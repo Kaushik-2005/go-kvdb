@@ -1,0 +1,44 @@
+/docs/
+
+# Build output and generated previews
+/bin/
+/dist/
+/.dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+
+# Coverage, profiles, and execution traces
+/coverage/
+coverage.out
+coverage-*.out
+coverage.html
+*.prof
+*.pprof
+trace.out
+
+# Local database data, logs, and temporary files
+/data/
+/logs/
+/tmp/
+*.log
+*.tmp
+
+# Local environment settings (keep example templates)
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Editor temporary files and local IDE state
+/.idea/
+*.swp
+*.swo
+*~
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
