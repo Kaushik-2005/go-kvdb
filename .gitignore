@@ -1,4 +1,7 @@
+# Local project documentation and instructions
 /docs/
+/roadmap.md
+/AGENTS.md
 
 # Build output and generated previews
 /bin/
