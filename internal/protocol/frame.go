@@ -1,0 +1,230 @@
+// Package protocol defines bounded peer-message wire encodings.
+package protocol
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+)
+
+const (
+	// FrameHeaderSize is the exact V1 header length.
+	FrameHeaderSize = 40
+
+	// MaxFrameSize includes the header and payload.
+	MaxFrameSize = 1 << 20
+
+	// MaxPayloadSize is the largest permitted payload.
+	MaxPayloadSize = MaxFrameSize - FrameHeaderSize
+
+	frameMagic   = "GOKVDBTP"
+	frameVersion = 1
+)
+
+var (
+	// ErrInvalidEncoding identifies malformed fields or encoded lengths.
+	ErrInvalidEncoding = errors.New("protocol: invalid encoding")
+
+	// ErrUnsupportedVersion identifies an unsupported wire version.
+	ErrUnsupportedVersion = errors.New("protocol: unsupported version")
+
+	// ErrUnsupportedType identifies an unsupported message identifier.
+	ErrUnsupportedType = errors.New("protocol: unsupported message type")
+
+	// ErrFrameTooLarge identifies an oversized encoder payload.
+	ErrFrameTooLarge = errors.New("protocol: frame too large")
+)
+
+// MessageType identifies a peer message.
+// Identifiers must never be renumbered or reused.
+type MessageType uint16
+
+const (
+	// MessageEchoRequest requests a byte-for-byte diagnostic response.
+	MessageEchoRequest MessageType = 0x0001
+
+	// MessageEchoResponse carries the original request payload.
+	MessageEchoResponse MessageType = 0x0002
+)
+
+// Header contains decoded V1 header fields.
+// TotalLength includes the fixed header.
+type Header struct {
+	TotalLength   uint32
+	Type          MessageType
+	CorrelationID uint64
+	SenderID      uint64
+	RecipientID   uint64
+}
+
+// Frame describes a complete peer message.
+//
+// Encoding borrows Payload for the duration of the call.
+// DecodeFrameView returns a borrowed Payload whose source must remain
+// unchanged while the view is consumed. No codec retains input buffers.
+type Frame struct {
+	Type          MessageType
+	CorrelationID uint64
+	SenderID      uint64
+	RecipientID   uint64
+	Payload       []byte
+}
+
+// EncodeHeader writes exactly FrameHeaderSize bytes.
+//
+// Field validation precedes destination-length checking.
+// Failure returns zero and leaves dst unchanged.
+// Success preserves the destination suffix.
+func EncodeHeader(dst []byte, h Header) (int, error) {
+	if err := validateHeader(h); err != nil {
+		return 0, err
+	}
+	if len(dst) < FrameHeaderSize {
+		return 0, io.ErrShortBuffer
+	}
+	writeHeader(dst, h)
+	return FrameHeaderSize, nil
+}
+
+// DecodeHeader validates exactly FrameHeaderSize supplied bytes.
+//
+// Validation order is supplied length, magic, version, type, total length,
+// correlation ID, sender ID, then recipient ID. Failure returns a zero Header.
+func DecodeHeader(src []byte) (Header, error) {
+	if len(src) < FrameHeaderSize {
+		return Header{}, io.ErrUnexpectedEOF
+	}
+	if len(src) != FrameHeaderSize {
+		return Header{}, ErrInvalidEncoding
+	}
+	if string(src[:8]) != frameMagic {
+		return Header{}, ErrInvalidEncoding
+	}
+	if binary.LittleEndian.Uint16(src[8:10]) != frameVersion {
+		return Header{}, ErrUnsupportedVersion
+	}
+
+	h := Header{
+		TotalLength:   binary.LittleEndian.Uint32(src[12:16]),
+		Type:          MessageType(binary.LittleEndian.Uint16(src[10:12])),
+		CorrelationID: binary.LittleEndian.Uint64(src[16:24]),
+		SenderID:      binary.LittleEndian.Uint64(src[24:32]),
+		RecipientID:   binary.LittleEndian.Uint64(src[32:40]),
+	}
+	if err := validateHeader(h); err != nil {
+		return Header{}, err
+	}
+	return h, nil
+}
+
+// FrameEncodedSize validates f and returns its complete encoded length.
+//
+// Payload size precedes type and identifier validation.
+// Failure returns size zero.
+func FrameEncodedSize(f Frame) (int, error) {
+	if len(f.Payload) > MaxPayloadSize {
+		return 0, ErrFrameTooLarge
+	}
+
+	// Payload length is bounded before addition or uint32 conversion.
+	size := FrameHeaderSize + len(f.Payload)
+	if err := validateHeader(headerForFrame(f, size)); err != nil {
+		return 0, err
+	}
+	return size, nil
+}
+
+// EncodeFrame writes f into a caller-owned destination.
+//
+// Validation precedes destination-length checking. Failure returns zero
+// and leaves dst unchanged. Success preserves the destination suffix.
+// Payload and dst must not overlap.
+func EncodeFrame(dst []byte, f Frame) (int, error) {
+	size, err := FrameEncodedSize(f)
+	if err != nil {
+		return 0, err
+	}
+	if len(dst) < size {
+		return 0, io.ErrShortBuffer
+	}
+
+	writeHeader(dst, headerForFrame(f, size))
+	copy(dst[FrameHeaderSize:size], f.Payload)
+	return size, nil
+}
+
+// DecodeFrameView validates one exact complete frame.
+//
+// Payload aliases src and has capacity equal to its length.
+// Failure returns a zero Frame. Trailing bytes are invalid.
+// A complete header is validated before its declared length is trusted.
+func DecodeFrameView(src []byte) (Frame, error) {
+	if len(src) < FrameHeaderSize {
+		return Frame{}, io.ErrUnexpectedEOF
+	}
+
+	h, err := DecodeHeader(src[:FrameHeaderSize])
+	if err != nil {
+		return Frame{}, err
+	}
+
+	// DecodeHeader bounded TotalLength to at most 1 MiB, representable as int.
+	total := int(h.TotalLength)
+	if len(src) < total {
+		return Frame{}, io.ErrUnexpectedEOF
+	}
+	if len(src) != total {
+		return Frame{}, ErrInvalidEncoding
+	}
+
+	return Frame{
+		Type:          h.Type,
+		CorrelationID: h.CorrelationID,
+		SenderID:      h.SenderID,
+		RecipientID:   h.RecipientID,
+		Payload:       src[FrameHeaderSize:total:total],
+	}, nil
+}
+
+func validateHeader(h Header) error {
+	switch h.Type {
+	case MessageEchoRequest, MessageEchoResponse:
+	default:
+		return ErrUnsupportedType
+	}
+
+	if h.TotalLength < FrameHeaderSize || h.TotalLength > MaxFrameSize {
+		return ErrInvalidEncoding
+	}
+	if h.CorrelationID == 0 {
+		return ErrInvalidEncoding
+	}
+	if h.SenderID == 0 {
+		return ErrInvalidEncoding
+	}
+	if h.RecipientID == 0 {
+		return ErrInvalidEncoding
+	}
+	return nil
+}
+
+func headerForFrame(f Frame, size int) Header {
+	return Header{
+		TotalLength:   uint32(size),
+		Type:          f.Type,
+		CorrelationID: f.CorrelationID,
+		SenderID:      f.SenderID,
+		RecipientID:   f.RecipientID,
+	}
+}
+
+// writeHeader requires validated fields and sufficient destination length.
+func writeHeader(dst []byte, h Header) {
+	copy(dst[:8], frameMagic)
+	binary.LittleEndian.PutUint16(dst[8:10], frameVersion)
+	binary.LittleEndian.PutUint16(dst[10:12], uint16(h.Type))
+	binary.LittleEndian.PutUint32(dst[12:16], h.TotalLength)
+	binary.LittleEndian.PutUint64(dst[16:24], h.CorrelationID)
+	binary.LittleEndian.PutUint64(dst[24:32], h.SenderID)
+	binary.LittleEndian.PutUint64(dst[32:40], h.RecipientID)
+}
