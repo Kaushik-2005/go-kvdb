@@ -45,6 +45,19 @@ const (
 
 	// MessageEchoResponse carries the original request payload.
 	MessageEchoResponse MessageType = 0x0002
+
+	// MessageRequestVote carries a fixed-size election request.
+	MessageRequestVote MessageType = 0x0101
+
+	// MessageRequestVoteResponse carries a fixed-size election response.
+	MessageRequestVoteResponse MessageType = 0x0102
+
+	// MessageHeartbeatRequest carries restricted empty AppendEntries.
+	// It cannot carry log entries or a nonzero leader commit index.
+	MessageHeartbeatRequest MessageType = 0x0103
+
+	// MessageHeartbeatResponse carries the restricted heartbeat result.
+	MessageHeartbeatResponse MessageType = 0x0104
 )
 
 // Header contains decoded V1 header fields.
@@ -187,14 +200,8 @@ func DecodeFrameView(src []byte) (Frame, error) {
 }
 
 func validateHeader(h Header) error {
-	switch h.Type {
-	case MessageEchoRequest, MessageEchoResponse:
-	default:
-		return ErrUnsupportedType
-	}
-
-	if h.TotalLength < FrameHeaderSize || h.TotalLength > MaxFrameSize {
-		return ErrInvalidEncoding
+	if err := validateMessageLength(h.Type, h.TotalLength); err != nil {
+		return err
 	}
 	if h.CorrelationID == 0 {
 		return ErrInvalidEncoding
@@ -203,6 +210,37 @@ func validateHeader(h Header) error {
 		return ErrInvalidEncoding
 	}
 	if h.RecipientID == 0 {
+		return ErrInvalidEncoding
+	}
+	return nil
+}
+
+// validateMessageLength checks type before length. Echo has a variable-size
+// envelope; each currently supported Raft message has one exact total length.
+//
+// It validates only the envelope, never payload contents.
+func validateMessageLength(kind MessageType, total uint32) error {
+	var exact uint32
+
+	switch kind {
+	case MessageEchoRequest, MessageEchoResponse:
+		// Variable payload, bounded by the common frame limits.
+	case MessageRequestVote:
+		exact = FrameHeaderSize + RequestVotePayloadSize
+	case MessageRequestVoteResponse:
+		exact = FrameHeaderSize + RequestVoteResponsePayloadSize
+	case MessageHeartbeatRequest:
+		exact = FrameHeaderSize + HeartbeatRequestPayloadSize
+	case MessageHeartbeatResponse:
+		exact = FrameHeaderSize + HeartbeatResponsePayloadSize
+	default:
+		return ErrUnsupportedType
+	}
+
+	if total < FrameHeaderSize || total > MaxFrameSize {
+		return ErrInvalidEncoding
+	}
+	if exact != 0 && total != exact {
 		return ErrInvalidEncoding
 	}
 	return nil

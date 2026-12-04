@@ -37,6 +37,9 @@ type Endpoint struct {
 	closed   bool
 	done     chan struct{}
 	closeErr error
+
+	// Immutable after construction; nil retains the Echo-only policy.
+	handler RequestHandler
 }
 
 // endpointConn prevents concurrent cleanup paths from closing a socket twice.
@@ -59,6 +62,10 @@ func listenWith(
 	opts Options,
 	bind func(string, string) (net.Listener, error),
 ) (*Endpoint, error) {
+	return listenWithHandler(opts, bind, nil)
+}
+
+func listenWithHandler(opts Options, bind func(string, string) (net.Listener, error), handler RequestHandler) (*Endpoint, error) {
 	if bind == nil {
 		return nil, ErrInvalidArgument
 	}
@@ -82,6 +89,7 @@ func listenWith(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Endpoint{
+		handler:       handler,
 		opts:          prepared,
 		peers:         make(map[uint64]PeerConfig, len(prepared.Peers)),
 		listener:      listener,
@@ -172,7 +180,9 @@ func (e *Endpoint) runInbound(conn *endpointConn) {
 			return
 		}
 		received, err := readFrame(conn, e.opts.Budget, func(header protocol.Header) error {
-			if header.Type != protocol.MessageEchoRequest {
+			if header.Type != protocol.MessageEchoRequest &&
+				(e.handler == nil || (header.Type != protocol.MessageRequestVote &&
+					header.Type != protocol.MessageHeartbeatRequest)) {
 				return ErrUnexpectedMessage
 			}
 			if header.RecipientID != e.opts.LocalID {
@@ -190,7 +200,7 @@ func (e *Endpoint) runInbound(conn *endpointConn) {
 		if err != nil {
 			return
 		}
-		err = e.respondEcho(conn, received)
+		err = e.respondRequest(conn, received)
 		received.Close()
 		if err != nil {
 			return

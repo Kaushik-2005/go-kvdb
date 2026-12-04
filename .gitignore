@@ -3,6 +3,9 @@
 /roadmap.md
 /AGENTS.md
 
+# Local Go test sources
+*_test.go
+
 # Build output and generated previews
 /bin/
 /dist/

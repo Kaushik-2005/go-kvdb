@@ -58,7 +58,8 @@ func AcquireDirectory(path string) (directory *Directory, err error) {
 	var before unix.Stat_t
 	statErr := statLinuxNoFollow(dirFD, "LOCK", &before)
 
-	flags := unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	baseFlags := unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	flags := baseFlags
 
 	existed := statErr == nil
 	switch {
@@ -67,13 +68,26 @@ func AcquireDirectory(path string) (directory *Directory, err error) {
 			return nil, fmt.Errorf("inspect LOCK: %w", ErrNotRegular)
 		}
 	case errors.Is(statErr, unix.ENOENT):
-		// An intervening creator causes failure instead of replacement.
+		// Create without replacing an existing entry.
 		flags |= unix.O_CREAT | unix.O_EXCL
 	default:
 		return nil, fmt.Errorf("inspect LOCK: %w", statErr)
 	}
 
 	lockFD, err = openLinuxAt(dirFD, "LOCK", flags, 0600)
+	if !existed && errors.Is(err, unix.EEXIST) {
+		// Another initializer created LOCK after our inspection.
+		// Inspect that entry before opening it without creation flags.
+		if inspectErr := statLinuxNoFollow(dirFD, "LOCK", &before); inspectErr != nil {
+			return nil, fmt.Errorf("inspect concurrently created LOCK: %w", inspectErr)
+		}
+		if before.Mode&unix.S_IFMT != unix.S_IFREG {
+			return nil, fmt.Errorf("inspect concurrently created LOCK: %w", ErrNotRegular)
+		}
+
+		existed = true
+		lockFD, err = openLinuxAt(dirFD, "LOCK", baseFlags, 0)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open LOCK: %w", err)
 	}

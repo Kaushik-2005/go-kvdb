@@ -52,6 +52,23 @@ func (e *Endpoint) echo(
 	dst []byte,
 	dial peerDialFunc,
 ) (int, error) {
+	return e.exchange(ctx, peerID, protocol.MessageEchoRequest,
+		protocol.MessageEchoResponse, payload, dst, dial)
+}
+
+// Exchange executes one explicitly paired peer RPC without replay. Payload and
+// dst are borrowed until return and must not overlap. Failure preserves dst.
+// Routing, correlation and canonical payloads are checked before cache reuse.
+func (e *Endpoint) Exchange(ctx context.Context, peerID uint64,
+	requestType, responseType protocol.MessageType, payload, dst []byte,
+) (int, error) {
+	return e.exchange(ctx, peerID, requestType, responseType, payload, dst, nil)
+}
+
+func (e *Endpoint) exchange(ctx context.Context, peerID uint64,
+	requestType, responseType protocol.MessageType, payload, dst []byte,
+	dial peerDialFunc,
+) (int, error) {
 	if ctx == nil {
 		return exchangeFailure(ErrInvalidArgument, false)
 	}
@@ -76,7 +93,12 @@ func (e *Endpoint) echo(
 		e.mu.Unlock()
 		return exchangeFailure(protocol.ErrFrameTooLarge, false)
 	}
-	if len(dst) < len(payload) {
+	responseLength, validationErr := validateExchange(requestType, responseType, payload)
+	if validationErr != nil {
+		e.mu.Unlock()
+		return exchangeFailure(validationErr, false)
+	}
+	if len(dst) < responseLength {
 		e.mu.Unlock()
 		return exchangeFailure(io.ErrShortBuffer, false)
 	}
@@ -154,16 +176,16 @@ func (e *Endpoint) echo(
 	var response protocol.Frame
 	if err == nil {
 		_, err = WriteFrame(tracked, e.opts.Budget, protocol.Frame{
-			Type: protocol.MessageEchoRequest, CorrelationID: correlation,
+			Type: requestType, CorrelationID: correlation,
 			SenderID: e.opts.LocalID, RecipientID: peerID, Payload: payload,
 		})
 	}
 	if err == nil {
 		received, err = readFrame(conn, e.opts.Budget, func(header protocol.Header) error {
-			if header.Type != protocol.MessageEchoResponse ||
+			if header.Type != responseType ||
 				header.CorrelationID != correlation ||
 				header.SenderID != peerID || header.RecipientID != e.opts.LocalID ||
-				header.TotalLength != uint32(protocol.FrameHeaderSize+len(payload)) {
+				header.TotalLength != uint32(protocol.FrameHeaderSize+responseLength) {
 				return ErrResponseMismatch
 			}
 			return nil
@@ -174,8 +196,14 @@ func (e *Endpoint) echo(
 	}
 	if err == nil {
 		response, err = received.View()
-		if err == nil && !bytes.Equal(response.Payload, payload) {
-			err = ErrResponseMismatch
+		if err == nil {
+			if requestType == protocol.MessageEchoRequest {
+				if !bytes.Equal(response.Payload, payload) {
+					err = ErrResponseMismatch
+				}
+			} else {
+				err = validateRaftPayload(response.Type, response.Payload)
+			}
 		}
 	}
 

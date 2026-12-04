@@ -16,6 +16,10 @@ The standalone database supports PUT, GET, DELETE and CAS, with session sequenci
 
 Diagnostic peer communication supports bounded TCP frames, persistent connections, request correlation, deadlines, cancellation, reconnect backoff and coordinated shutdown. Echo communication is implemented independently of database operations.
 
-Unit, race, fault-injection and process-restart checks are reported passing. Diagnostic transport checks have passed on native Windows and Ubuntu WSL2. Raft elections and replication, snapshots, the network database API, daemon and CLI remain unimplemented. Native Windows persistence is unsupported.
+The deterministic Raft core implements elections, term changes, durable-vote barriers and restricted heartbeats. Hard-state storage uses checksummed immutable generations and staged recovery. A single-owner driver connects the core to persistence and peer communication.
+
+Election-only node composition now includes TCP vote and heartbeat exchanges, bounded dispatch, startup, recovery and coordinated shutdown. These nodes use dedicated directories and an empty log. They do not replicate or serve database commands. The human reports passing the requested integration and race checks, including the supplied election/failover/restart checks. The latest report was not independently executed or accompanied by raw output.
+
+Earlier unit, race, fault-injection and process-restart checks are reported passing on native Windows and Ubuntu WSL2, with persistent-storage checks run on WSL2's Linux filesystem. Log replication, snapshots, the network database API, daemon and CLI remain unimplemented. Native Windows persistence is unsupported.
 
 The current implementation is not ready for production deployment or untrusted networks. Physical power-loss durability and total process-memory bounds have not been established.
