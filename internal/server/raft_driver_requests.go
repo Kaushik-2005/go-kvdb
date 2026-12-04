@@ -192,7 +192,7 @@ func (d *raftDriver) processRaftInput(input raftDriverInput) error {
 	return d.stepRaftInput(input)
 }
 
-// stepRaftInput is called only by the owner, including future direct ticks.
+// stepRaftInput is called only by the owner, including direct logical ticks.
 func (d *raftDriver) stepRaftInput(input raftDriverInput) error {
 	timeout, err := selectRaftElectionTimeout(d.options)
 	if err != nil {

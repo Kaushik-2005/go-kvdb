@@ -275,9 +275,8 @@ type raftDriver struct {
 	// Constructed once. Producers use mu for admission.
 	inputs chan raftDriverInput
 
-	peerJobs   [2]chan raft.Effect
-	peerWork   sync.WaitGroup
-	peerErrors [2]error // Protected by mu; latest peer diagnostic.
+	peerJobs [2]chan raft.Effect
+	peerWork sync.WaitGroup
 
 	// Accessed exclusively by the owner after Start.
 	tickTimer  raftDriverTimer
@@ -353,10 +352,6 @@ func (d *raftDriver) startWithOwner(owner func() error) error {
 	if d.phase != driverConstructed {
 		return errDriverUnavailable
 	}
-	if owner == nil {
-		return errInvalidDriverOptions
-	}
-
 	d.phase = driverRunning
 	go d.ownerMain(owner)
 	return nil

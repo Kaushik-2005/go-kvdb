@@ -31,9 +31,6 @@ func (d *raftDriver) runRaftPeerWorker(index int) {
 			return
 		case effect := <-d.peerJobs[index]:
 			event, err := d.callRaftPeer(index, effect)
-			d.mu.Lock()
-			d.peerErrors[index] = err
-			d.mu.Unlock()
 			if err != nil {
 				if errors.Is(err, errDriverInvariant) {
 					d.failRaftWorker(err)
