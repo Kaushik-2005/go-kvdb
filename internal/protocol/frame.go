@@ -58,6 +58,12 @@ const (
 
 	// MessageHeartbeatResponse carries the restricted heartbeat result.
 	MessageHeartbeatResponse MessageType = 0x0104
+
+	// MessageAppendEntriesRequest carries zero or one entry and a commit index.
+	MessageAppendEntriesRequest MessageType = 0x0105
+
+	// MessageAppendEntriesResponse carries the full AppendEntries result.
+	MessageAppendEntriesResponse MessageType = 0x0106
 )
 
 // Header contains decoded V1 header fields.
@@ -215,8 +221,8 @@ func validateHeader(h Header) error {
 	return nil
 }
 
-// validateMessageLength checks type before length. Echo has a variable-size
-// envelope; each currently supported Raft message has one exact total length.
+// validateMessageLength checks type before length. Echo and full AppendEntries
+// requests have bounded variable lengths; other Raft messages have exact sizes.
 //
 // It validates only the envelope, never payload contents.
 func validateMessageLength(kind MessageType, total uint32) error {
@@ -233,6 +239,10 @@ func validateMessageLength(kind MessageType, total uint32) error {
 		exact = FrameHeaderSize + HeartbeatRequestPayloadSize
 	case MessageHeartbeatResponse:
 		exact = FrameHeaderSize + HeartbeatResponsePayloadSize
+	case MessageAppendEntriesRequest:
+		// Check the message-specific range after the common frame limits.
+	case MessageAppendEntriesResponse:
+		exact = FrameHeaderSize + AppendEntriesResponsePayloadSize
 	default:
 		return ErrUnsupportedType
 	}
@@ -241,6 +251,11 @@ func validateMessageLength(kind MessageType, total uint32) error {
 		return ErrInvalidEncoding
 	}
 	if exact != 0 && total != exact {
+		return ErrInvalidEncoding
+	}
+	if kind == MessageAppendEntriesRequest &&
+		(total < FrameHeaderSize+AppendEntriesRequestPrefixSize ||
+			total > FrameHeaderSize+MaxAppendEntriesRequestPayloadSize) {
 		return ErrInvalidEncoding
 	}
 	return nil

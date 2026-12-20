@@ -5,13 +5,19 @@ import (
 	"reflect"
 )
 
-// LogView provides immutable, deterministic access to a validated log.
+// LogView provides deterministic access to a validated, confirmed log.
 //
-// The caller retains ownership and keeps the view unchanged for the node's
-// lifetime. Methods must perform bounded in-memory lookups without I/O.
+// The caller retains ownership and serializes access with the node. Methods
+// must perform bounded in-memory lookups without I/O.
+//
+// The view must remain unchanged except when installing the exact log mutation
+// requested by an outstanding persistence effect. Installation is permitted
+// only after successful durability, immediately before delivering the matching
+// success completion. No ordinary event or concurrent lookup may run between
+// installation and completion. Hard-state-only persistence leaves it unchanged.
 //
 // TermAt(0) returns (0, true). Every positive index through Metadata's
-// LastIndex exists and has a positive term. Terms are nondecreasing.
+// LastIndex exists and has a positive term. Terms are non-decreasing.
 // An index beyond LastIndex returns (0, false).
 //
 // The provider owns and accounts for its backing allocations.
@@ -21,8 +27,26 @@ type LogView interface {
 	TermAt(index LogIndex) (Term, bool)
 }
 
+// ReplicationLogView provides confirmed entries to the deterministic core.
+//
+// Methods perform bounded in-memory lookups without I/O or allocation.
+// The provider owns and accounts for all retained backing storage.
+//
+// EntryAt returns false for index zero or an index beyond the log.
+// Every positive index through Metadata().LastIndex must exist.
+// Returned entries must agree with TermAt.
+//
+// Command bytes are read-only borrowed views with capacity equal to length.
+// The core must not retain them across Step calls. Asynchronous consumers
+// must obtain independently owned storage before retaining command bytes.
+type ReplicationLogView interface {
+	LogView
+
+	EntryAt(index LogIndex) (Entry, bool)
+}
+
 // validateLogView checks construction-time boundaries without scanning
-// the complete log. Success does not prove provider immutability or validate
+// the complete log. Success does not prove provider lifecycle compliance or validate
 // every interior entry.
 func validateLogView(view LogView) (LogMetadata, error) {
 	if nilLogView(view) {
@@ -125,4 +149,165 @@ func nilLogView(view LogView) bool {
 	default:
 		return false
 	}
+}
+
+// EntryKind identifies a logical log entry.
+type EntryKind uint8
+
+const (
+	// EntryCommand carries an opaque state-machine command.
+	EntryCommand EntryKind = iota + 1
+
+	// EntryNoop carries no command.
+	EntryNoop
+)
+
+// Entry describes one logical Raft log entry.
+// Command ownership is defined by the containing interface.
+type Entry struct {
+	Index   LogIndex
+	Term    Term
+	Kind    EntryKind
+	Command []byte
+}
+
+// LogMutation replaces the log suffix beginning at From.
+//
+// Entries must be nonempty, begin at From, and have consecutive indexes.
+// The prefix before From remains unchanged. The resulting log ends at
+// the last supplied entry. A committed entry must never be replaced.
+type LogMutation struct {
+	From    LogIndex
+	Entries []Entry
+}
+
+// MaxEntryCommandSize bounds opaque command bytes in a Raft entry.
+// It matches the existing standalone command-envelope limit.
+const MaxEntryCommandSize = 135168
+
+// MaxMutationEntries bounds one persistence mutation.
+// Initial replication processes one entry at a time.
+const MaxMutationEntries = 1
+
+// validateEntry checks representation, not command semantics
+func validateEntry(entry Entry, currentTerm Term) error {
+	if currentTerm == 0 || entry.Index == 0 ||
+		entry.Term == 0 || entry.Term > currentTerm {
+		return fmt.Errorf(
+			"%w: invalid entry index or term", ErrInvalidEvent,
+		)
+	}
+
+	switch entry.Kind {
+	case EntryCommand:
+		if len(entry.Command) == 0 ||
+			len(entry.Command) > MaxEntryCommandSize {
+			return fmt.Errorf(
+				"%w: invalid command entry size",
+				ErrInvalidEvent,
+			)
+		}
+
+	case EntryNoop:
+		if len(entry.Command) != 0 {
+			return fmt.Errorf(
+				"%w: no-op entry contains command bytes",
+				ErrInvalidEvent,
+			)
+		}
+
+	default:
+		return fmt.Errorf(
+			"%w: unknown entry kind", ErrInvalidEvent,
+		)
+	}
+
+	return nil
+}
+
+// ValidateLogMutation checks a proposed suffix replacement against the
+// confirmed log. Success returns the resulting log metadata.
+//
+// committed and expected are trusted local bookkeeping. Invalid local
+// bookkeeping or replacement of committed history is an invariant failure.
+//
+// This helper does not decide whether an incoming entry conflicts with an
+// existing entry. Transition processing must establish that first. Matching
+// entries must not cause needless suffix replacement.
+//
+// The function borrows all inputs for the call and retains no references.
+func ValidateLogMutation(
+	view LogView,
+	expected LogMetadata,
+	committed LogIndex,
+	currentTerm Term,
+	mutation LogMutation,
+) (LogMetadata, error) {
+	if !validLogMetadata(expected) ||
+		expected.LastTerm > currentTerm ||
+		committed > expected.LastIndex {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: inconsistent confirmed log state",
+			ErrInvariantViolation,
+		)
+	}
+
+	if mutation.From == 0 ||
+		len(mutation.Entries) == 0 ||
+		len(mutation.Entries) > MaxMutationEntries {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: invalid log mutation bounds", ErrInvalidEvent,
+		)
+	}
+
+	if mutation.From <= committed {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: replacement begins at committed index: %d",
+			ErrInvariantViolation, mutation.From,
+		)
+	}
+
+	// From is positive. Subtraction avoids overflowing LastIndex + 1
+	// when the confirmed log already ends at the maximum index.
+	prefixIndex := mutation.From - 1
+	if prefixIndex > expected.LastIndex {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: mutation leaves a log gap", ErrInvalidEvent,
+		)
+	}
+
+	prefixTerm, found, err := lookupLogTerm(
+		view, expected, prefixIndex,
+	)
+	if err != nil {
+		return LogMetadata{}, err
+	}
+	if !found {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: missing mutation prefix",
+			ErrInvariantViolation,
+		)
+	}
+
+	entry := mutation.Entries[0]
+	if err := validateEntry(entry, currentTerm); err != nil {
+		return LogMetadata{}, err
+	}
+	if entry.Index != mutation.From {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: entry index differs from mutation start",
+			ErrInvalidEvent,
+		)
+	}
+	if entry.Term < prefixTerm {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: entry term precedes retained prefix term",
+			ErrInvalidEvent,
+		)
+	}
+
+	return LogMetadata{
+		LastIndex: entry.Index,
+		LastTerm:  entry.Term,
+	}, nil
 }

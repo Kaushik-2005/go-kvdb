@@ -1,0 +1,301 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go-kvdb/internal/kv"
+	"go-kvdb/internal/raft"
+	"go-kvdb/internal/resource"
+	"go-kvdb/internal/storage"
+	"go-kvdb/internal/storage/wal"
+	"go-kvdb/internal/transport"
+)
+
+// ReplicationNodeOptions configures one member of a static three-node group.
+// Identities and membership must remain stable across restart; incarnation
+// must be fresh within the persistence-completion routing domain.
+//
+// Writer limits and MaxLogCommandBytes are explicit local capacities, not
+// throughput targets. Writer.Budget and Transport.Budget must be nil: the
+// coordinator creates and shares one budget. Transport peers must identify
+// exactly the two remote members. Membership is trusted configuration; the
+// replicated journal does not independently persist or validate membership.
+type ReplicationNodeOptions struct {
+	DatabaseID  [16]byte
+	LocalID     raft.NodeID
+	Members     [3]raft.NodeID
+	Incarnation uint64
+
+	Transport transport.Options
+	Writer    wal.RaftWriterOptions
+
+	TickInterval           time.Duration
+	RPCTimeout             time.Duration
+	ElectionMinTicks       uint64
+	ElectionMaxTicks       uint64
+	HeartbeatIntervalTicks uint64
+	MaxQueuedEvents        uint64
+	MaxLogCommandBytes     uint64
+	MaxOwnedBytes          uint64
+	MaxReservations        uint64
+
+	// EnableKVApplication applies committed commands using the existing KV
+	// profile. False preserves replication-only operation. The profile is a
+	// trusted configuration/implementation contract, not a persisted selector.
+	// No client API or live KV inspection is exposed by enabling this option.
+	EnableKVApplication bool
+
+	// Optional deterministic selector, exclusively called during construction
+	// and by the core owner. It must not block, reenter, or perform I/O.
+	NextElectionTimeout func() uint64
+}
+
+// ReplicationNode owns replicated storage, a private logical log, a driver,
+// and peer transport. It exposes consensus inspection, not a client API or
+// linearizable read authority. KV application is explicitly opt-in.
+// Methods may be called concurrently after successful construction.
+type ReplicationNode struct {
+	noCopy serverNoCopy
+
+	driver   *raftDriver
+	endpoint *transport.Endpoint
+	state    *storage.ReplicatedStorage
+	log      *raftLogBuffer
+	kvState  *kv.State
+	budget   *resource.Budget
+
+	once     sync.Once
+	closeErr error
+}
+
+// InitializeReplicationNode initializes an existing empty directory and
+// activates replication only after durable initialization and composition.
+func InitializeReplicationNode(ctx context.Context, path string, opts ReplicationNodeOptions) (*ReplicationNode, error) {
+	return openReplicationNode(ctx, path, opts, true)
+}
+
+// OpenReplicationNode validates and recovers a replicated journal, then
+// activates a follower. Journal recovery alone does not establish commitment
+// or apply commands. After activation, peer messages may confirm commitment.
+// Standalone and election-only formats are not migrated.
+func OpenReplicationNode(ctx context.Context, path string, opts ReplicationNodeOptions) (*ReplicationNode, error) {
+	return openReplicationNode(ctx, path, opts, false)
+}
+
+func prepareReplicationNode(opts ReplicationNodeOptions) (raftDriverOptions, error) {
+	w := opts.Writer
+	maxInt := uint64(^uint(0) >> 1)
+	if w.Budget != nil || opts.MaxLogCommandBytes == 0 ||
+		w.SegmentTarget < wal.MinRaftSegmentTarget || w.SegmentTarget > uint64(1<<63-1) ||
+		w.MaxSegments == 0 || w.MaxSegments > maxInt ||
+		w.MaxJournalBytes < wal.RaftFileHeaderSize ||
+		w.MaxLogicalEntries == 0 || w.MaxLogicalEntries > maxInt/8 ||
+		w.MaxDirectoryEntries < 4 || w.MaxDirectoryEntries > maxInt ||
+		w.MaxTemporaryArtifacts == 0 {
+		return raftDriverOptions{}, errInvalidDriverOptions
+	}
+	// Reuse existing membership, peer, timing and selector validation without
+	// changing the public election-only coordinator or its storage format.
+	prepared, err := prepareElectionNode(ElectionNodeOptions{
+		DatabaseID: opts.DatabaseID, LocalID: opts.LocalID,
+		Members: opts.Members, Incarnation: opts.Incarnation,
+		Transport: opts.Transport, TickInterval: opts.TickInterval,
+		RPCTimeout: opts.RPCTimeout, ElectionMinTicks: opts.ElectionMinTicks,
+		ElectionMaxTicks: opts.ElectionMaxTicks, HeartbeatIntervalTicks: opts.HeartbeatIntervalTicks,
+		MaxQueuedEvents: opts.MaxQueuedEvents, MaxDirectoryEntries: w.MaxDirectoryEntries,
+		MaxOwnedBytes: opts.MaxOwnedBytes, MaxReservations: opts.MaxReservations,
+		NextElectionTimeout: opts.NextElectionTimeout,
+	})
+	if err != nil {
+		return raftDriverOptions{}, err
+	}
+	prepared.Core.AppendNoopOnElection = true
+	return prepared, nil
+}
+
+func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeOptions, initialize bool) (result *ReplicationNode, resultErr error) {
+	if ctx == nil || path == "" {
+		return nil, errInvalidDriverOptions
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	driverOptions, err := prepareReplicationNode(opts)
+	if err != nil {
+		return nil, err
+	}
+	budget, err := resource.NewBudget(opts.MaxOwnedBytes, opts.MaxReservations)
+	if err != nil {
+		return nil, err
+	}
+	node := &ReplicationNode{budget: budget}
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, node.Close())
+			result = nil
+		}
+	}()
+	driverOptions.Budget = budget
+	if opts.EnableKVApplication {
+		node.kvState, err = kv.NewState(budget)
+		if err != nil {
+			return nil, err
+		}
+		applier, err := newRaftKVApplier(node.kvState)
+		if err != nil {
+			return nil, err
+		}
+		driverOptions.Applier = applier
+	}
+	node.log, err = newRaftLogBuffer(budget, opts.Writer.MaxLogicalEntries, opts.MaxLogCommandBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	// The listener detects predictable transport failures before database
+	// mutation. Its handlers remain unavailable until the driver is published.
+	var installed atomic.Pointer[raftDriver]
+	handler := &raftReplicationProtocolHandler{
+		raftProtocolHandler: raftProtocolHandler{localID: uint64(opts.LocalID), driver: installed.Load},
+		appendEntries:       func() raftAppendEntriesReceiver { return installed.Load() },
+	}
+	network := opts.Transport
+	network.LocalID, network.Budget = uint64(opts.LocalID), budget
+	node.endpoint, err = transport.ListenRaft(network, handler)
+	if err != nil {
+		return nil, err
+	}
+	storageOptions := storage.ReplicatedOptions{
+		DatabaseID: opts.DatabaseID, NodeID: uint64(opts.LocalID), Writer: opts.Writer,
+	}
+	storageOptions.Writer.Budget = budget
+	if initialize {
+		// Validate the proposed empty follower before durable initialization.
+		if _, err := raft.NewNode(driverOptions.Core, raft.HardState{}, node.log); err != nil {
+			return nil, errors.Join(errInvalidDriverOptions, err)
+		}
+		node.state, err = storage.InitializeReplicated(ctx, path, storageOptions)
+	} else {
+		err = node.recoverReplication(ctx, path, storageOptions, driverOptions)
+	}
+	if err != nil {
+		return nil, err
+	}
+	adapter, err := newRaftStorageAdapter(node.state, node.log)
+	if err != nil {
+		return nil, err
+	}
+	client, err := newRaftReplicationProtocolClient(opts.LocalID, node.endpoint, budget)
+	if err != nil {
+		return nil, err
+	}
+	node.driver, err = newRaftDriver(driverOptions, adapter, adapter, client)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	installed.Store(node.driver)
+	if err := node.driver.Start(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return node, nil
+}
+
+func (n *ReplicationNode) recoverReplication(
+	ctx context.Context,
+	path string,
+	opts storage.ReplicatedOptions,
+	driverOptions raftDriverOptions,
+) (resultErr error) {
+	recovery, err := storage.BeginReplicatedRecovery(ctx, path, opts)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, recovery.Close()) }()
+	hard, err := recovery.HardState()
+	if err != nil {
+		return err
+	}
+	if err := recovery.Scan(ctx, func(view wal.RaftMutationView) error {
+		mutation := view.Mutation
+		entry := raft.Entry{
+			Index: raft.LogIndex(mutation.ReplacementIndex), Term: raft.Term(mutation.EntryTerm),
+			Command: mutation.Command,
+		}
+		switch mutation.Kind {
+		case wal.RaftEntryCommand:
+			entry.Kind = raft.EntryCommand
+		case wal.RaftEntryNoop:
+			entry.Kind = raft.EntryNoop
+		default:
+			return errDriverInvariant
+		}
+		prepared, err := n.log.prepare(raft.Term(hard.Term), 0, raft.LogMutation{
+			From: entry.Index, Entries: []raft.Entry{entry},
+		})
+		if err != nil {
+			return err
+		}
+		defer prepared.abort()
+		return n.log.install(prepared)
+	}); err != nil {
+		return err
+	}
+	// Validate membership eligibility, hard state and private log before any
+	// recovery repair. The temporary core emits no events or external effects.
+	if _, err := raft.NewNode(driverOptions.Core, raft.HardState{
+		Term: raft.Term(hard.Term), VotedFor: raft.NodeID(hard.VotedFor),
+	}, n.log); err != nil {
+		return errors.Join(errInvalidDriverOptions, err)
+	}
+	n.state, err = recovery.Finish(ctx)
+	return err
+}
+
+// Addr returns the peer listener address, not a client database address.
+func (n *ReplicationNode) Addr() (string, error) {
+	if n == nil {
+		return "", errDriverUnavailable
+	}
+	return n.endpoint.Addr()
+}
+
+// Inspect returns the last published consensus snapshot. Recovery restores
+// zero commit/applied indexes; later protocol processing may advance commit
+// and, when explicitly enabled, application progress.
+func (n *ReplicationNode) Inspect() (raft.Snapshot, error) {
+	if n == nil {
+		return raft.Snapshot{}, errDriverUnavailable
+	}
+	return n.driver.Inspect()
+}
+
+// Close joins the driver and its persistence/workers, closes transport,
+// releases KV state and the logical log, then closes storage and directory
+// ownership. KV state must outlive the driver's last application completion.
+// Concurrent and repeated callers observe the same cleanup result.
+func (n *ReplicationNode) Close() error {
+	if n == nil {
+		return nil
+	}
+	n.once.Do(func() {
+		n.closeErr = errors.Join(n.closeErr, n.driver.Close())
+		n.closeErr = errors.Join(n.closeErr, n.endpoint.Close())
+		n.kvState.Close()
+		n.log.Close()
+		n.closeErr = errors.Join(n.closeErr, n.state.Close())
+		if n.budget.UsedBytes() != 0 || n.budget.Outstanding() != 0 {
+			n.closeErr = errors.Join(n.closeErr, errDriverInvariant)
+		}
+	})
+	return n.closeErr
+}

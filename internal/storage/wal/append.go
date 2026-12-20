@@ -26,10 +26,10 @@ var (
 type PersistenceState uint8
 
 const (
-	// AppendNotStarted means this call did not begin its command write.
+	// AppendNotStarted means this call did not begin its record write.
 	AppendNotStarted PersistenceState = iota + 1
 
-	// AppendMayHavePersisted means this call's command may have reached storage.
+	// AppendMayHavePersisted means this call's record may have reached storage.
 	AppendMayHavePersisted
 )
 
@@ -44,7 +44,8 @@ const (
 	LogFailed
 )
 
-// AppendError separates current-command uncertainty from writer health.
+// AppendError separates current-record uncertainty from writer health.
+// A record is a standalone command or a replicated journal mutation.
 type AppendError struct {
 	Persistence PersistenceState
 	Health      LogHealth

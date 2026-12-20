@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go-kvdb/internal/raft"
+	"go-kvdb/internal/resource"
 )
 
 var (
@@ -23,6 +24,13 @@ var (
 
 type raftDriverOptions struct {
 	Core raft.Config
+
+	// Budget is borrowed. Nil preserves election-only operation;
+	// full AppendEntries admission and dispatch require an initialized budget.
+	Budget *resource.Budget
+
+	// Applier is borrowed and owner-only. Nil disables committed application.
+	Applier raftEntryApplier
 
 	TickInterval     time.Duration
 	RPCTimeout       time.Duration
@@ -58,6 +66,9 @@ func defaultRaftDriverOptions() raftDriverOptions {
 func prepareRaftDriverOptions(
 	opts raftDriverOptions,
 ) (raftDriverOptions, error) {
+	if opts.Applier != nil && nilRaftDriverDependency(opts.Applier) {
+		return raftDriverOptions{}, errInvalidDriverOptions
+	}
 	if opts.TickInterval <= 0 || opts.RPCTimeout <= 0 {
 		return raftDriverOptions{}, fmt.Errorf(
 			"%w: nonpositive tick or RPC duration",
@@ -116,6 +127,13 @@ func prepareRaftDriverOptions(
 			errInvalidDriverOptions,
 		)
 	}
+	if opts.Budget != nil {
+		probe, err := opts.Budget.Acquire(1)
+		if err != nil {
+			return raftDriverOptions{}, errors.Join(errInvalidDriverOptions, err)
+		}
+		probe.Release()
+	}
 	return opts, nil
 }
 
@@ -154,8 +172,9 @@ type raftDriverPreparation struct {
 // reads confirmed hard state once, and constructs a private ready follower.
 //
 // It borrows all dependencies, starts no goroutines, and never closes,
-// persists, sends, or invokes the timeout selector. The caller must keep the
-// borrowed LogView immutable for the node's lifetime.
+// persists, sends, or invokes the timeout selector. The caller must follow
+// LogView's controlled-update contract. Log mutations require a store that
+// implements raftBatchStore.
 func prepareRaftDriver(
 	opts raftDriverOptions,
 	log raft.LogView,
@@ -275,7 +294,7 @@ type raftDriver struct {
 	// Constructed once. Producers use mu for admission.
 	inputs chan raftDriverInput
 
-	peerJobs [2]chan raft.Effect
+	peerJobs [2]chan raftDriverPeerJob
 	peerWork sync.WaitGroup
 
 	// Accessed exclusively by the owner after Start.
@@ -316,9 +335,9 @@ func newRaftDriver(
 		done:        make(chan struct{}),
 		shutdownCtx: ctx,
 		cancel:      cancel,
-		peerJobs: [2]chan raft.Effect{
-			make(chan raft.Effect),
-			make(chan raft.Effect),
+		peerJobs: [2]chan raftDriverPeerJob{
+			make(chan raftDriverPeerJob),
+			make(chan raftDriverPeerJob),
 		},
 		inputs: make(
 			chan raftDriverInput,

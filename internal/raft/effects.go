@@ -13,10 +13,16 @@ type PersistenceID struct {
 	Sequence    uint64
 }
 
-// PersistenceBatch requests durable replacement of election HardState.
+// PersistenceBatch requests a durable hard-state transition and optional
+// suffix replacement. State describes the resulting hard state.
+//
+// Log descriptors belong to the effect consumer. Command bytes are borrowed;
+// the consumer must obtain budgeted ownership before retaining them.
+// Success requires completion of every requested durability operation.
 type PersistenceBatch struct {
 	ID    PersistenceID
 	State HardState
+	Log   *LogMutation
 }
 
 // EventKind identifies the active fields in an Event.
@@ -33,10 +39,18 @@ const (
 	EventPersistenceSucceeded
 	// EventPersistenceFailed reports an identified persistence failure.
 	EventPersistenceFailed
-	// EventAppendEntries delivers an empty logical AppendEntries request.
+	// EventAppendEntries delivers a logical AppendEntries request.
 	EventAppendEntries
 	// EventAppendEntriesResponse delivers its logical response.
 	EventAppendEntriesResponse
+	// EventApplyReady requests the next committed entry.
+	EventApplyReady
+	// EventApplicationSucceeded confirms the outstanding application.
+	EventApplicationSucceeded
+	// EventApplicationFailed reports unsuccessful application.
+	EventApplicationFailed
+	// EventProposeCommand requests a local leader append of opaque command bytes.
+	EventProposeCommand
 )
 
 // Event is a tagged logical input.
@@ -58,6 +72,11 @@ type Event struct {
 	PersistenceID    PersistenceID
 	PersistenceError error
 
+	ApplicationIndex LogIndex
+	ApplicationError error
+
+	Proposal *CommandProposal
+
 	NextElectionTimeoutTicks uint64
 }
 
@@ -71,10 +90,12 @@ const (
 	EffectSendRequestVote
 	// EffectSendRequestVoteResponse releases an executable vote response.
 	EffectSendRequestVoteResponse
-	// EffectSendAppendEntries releases an empty AppendEntries request.
+	// EffectSendAppendEntries releases a heartbeat or one-entry request.
 	EffectSendAppendEntries
 	// EffectSendAppendEntriesResponse releases its logical response.
 	EffectSendAppendEntriesResponse
+	// EffectApply requests synchronous application of one committed entry.
+	EffectApply
 )
 
 // Effect is copied output with exactly one active payload.
@@ -89,6 +110,10 @@ type Effect struct {
 	RequestVoteResponse   RequestVoteResponse
 	AppendEntries         AppendEntries
 	AppendEntriesResponse AppendEntriesResponse
+
+	// Application owns its descriptor and borrows confirmed command bytes.
+	// Consume synchronously before delivering its completion.
+	Application *Entry
 }
 
 func validPersistenceID(id PersistenceID) bool {
@@ -118,6 +143,27 @@ func validateEventShape(event Event) error {
 		event.AppendEntries = AppendEntries{}
 	case EventAppendEntriesResponse:
 		event.AppendEntriesResponse = AppendEntriesResponse{}
+	case EventApplyReady:
+		if event.NextElectionTimeoutTicks != 0 {
+			return ErrInvalidEvent
+		}
+	case EventApplicationSucceeded:
+		if event.NextElectionTimeoutTicks != 0 {
+			return ErrInvalidEvent
+		}
+		event.ApplicationIndex = 0
+	case EventApplicationFailed:
+		if event.ApplicationError == nil ||
+			event.NextElectionTimeoutTicks != 0 {
+			return ErrInvalidEvent
+		}
+		event.ApplicationIndex = 0
+		event.ApplicationError = nil
+	case EventProposeCommand:
+		if event.Proposal == nil || event.NextElectionTimeoutTicks != 0 {
+			return ErrInvalidEvent
+		}
+		event.Proposal = nil
 	default:
 		return ErrInvalidEvent
 	}
@@ -127,7 +173,10 @@ func validateEventShape(event Event) error {
 		event.AppendEntries != (AppendEntries{}) ||
 		event.AppendEntriesResponse != (AppendEntriesResponse{}) ||
 		event.PersistenceID != (PersistenceID{}) ||
-		event.PersistenceError != nil {
+		event.PersistenceError != nil ||
+		event.ApplicationIndex != 0 ||
+		event.ApplicationError != nil ||
+		event.Proposal != nil {
 		return ErrInvalidEvent
 	}
 	return nil
@@ -172,6 +221,17 @@ func validateEffects(effects []Effect) error {
 			}
 			effect.AppendEntriesResponse = AppendEntriesResponse{}
 
+		case EffectApply:
+			if len(effects) != 1 || effect.Application == nil {
+				return ErrInvariantViolation
+			}
+			if err := validateEntry(
+				*effect.Application, effect.Application.Term,
+			); err != nil {
+				return ErrInvariantViolation
+			}
+			effect.Application = nil
+
 		default:
 			return ErrInvariantViolation
 		}
@@ -180,7 +240,8 @@ func validateEffects(effects []Effect) error {
 			effect.RequestVote != (RequestVote{}) ||
 			effect.RequestVoteResponse != (RequestVoteResponse{}) ||
 			effect.AppendEntries != (AppendEntries{}) ||
-			effect.AppendEntriesResponse != (AppendEntriesResponse{}) {
+			effect.AppendEntriesResponse != (AppendEntriesResponse{}) ||
+			effect.Application != nil {
 			return ErrInvariantViolation
 		}
 	}

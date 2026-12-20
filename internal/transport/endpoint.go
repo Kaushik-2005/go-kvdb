@@ -180,9 +180,7 @@ func (e *Endpoint) runInbound(conn *endpointConn) {
 			return
 		}
 		received, err := readFrame(conn, e.opts.Budget, func(header protocol.Header) error {
-			if header.Type != protocol.MessageEchoRequest &&
-				(e.handler == nil || (header.Type != protocol.MessageRequestVote &&
-					header.Type != protocol.MessageHeartbeatRequest)) {
+			if !e.acceptsRequest(header.Type) {
 				return ErrUnexpectedMessage
 			}
 			if header.RecipientID != e.opts.LocalID {

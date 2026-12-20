@@ -87,6 +87,25 @@ type Config struct {
 	Incarnation                 uint64
 	InitialElectionTimeoutTicks uint64
 	HeartbeatIntervalTicks      uint64
+
+	// AppendNoopOnElection enables current-term no-op persistence on election.
+	// False preserves the existing election-only development mode.
+	// Replicated operation must enable this policy when composed.
+	AppendNoopOnElection bool
+}
+
+// ReplicationProgress tracks one member during the current leadership term.
+//
+// MatchIndex is confirmed replicated history. NextIndex is the next position
+// to probe or send.
+//
+// NextExhausted represents a conceptual next index beyond MaxUint64.
+// In that state NextIndex is MaxUint64; it must not be incremented.
+type ReplicationProgress struct {
+	Node          NodeID
+	MatchIndex    LogIndex
+	NextIndex     LogIndex
+	NextExhausted bool
 }
 
 // Snapshot is copied diagnostic state, including during pending/failure.
@@ -103,6 +122,21 @@ type Snapshot struct {
 	WorkingHardState HardState
 	DurableHardState HardState
 	Log              LogMetadata
+
+	// CommitIndex is the highest entry known committed.
+	// It starts at zero and is distinct from state-machine application.
+	CommitIndex LogIndex
+
+	// Progress follows Members order and is populated only while leader.
+	// Its fixed array contains independently copied scalar values.
+	Progress [3]ReplicationProgress
+
+	// LastApplied is the highest successfully applied index.
+	// It is volatile application progress, not a durable checkpoint.
+	LastApplied LogIndex
+
+	// ApplyingIndex identifies the outstanding application, or zero.
+	ApplyingIndex LogIndex
 
 	GrantedVoteCount uint8
 	PendingID        PersistenceID
@@ -219,27 +253,32 @@ func validateVoteResponse(response RequestVoteResponse, cfg Config) error {
 	return nil
 }
 
-// AppendEntries represents an empty logical AppendEntries request.
+// AppendEntries represents a logical leader request with zero or one entry.
 //
-// No entry payload is representable in this step. LeaderCommit must be zero.
-// PrevLog identifies the preceding log position, including the zero boundary.
+// PrevLog identifies the preceding position, including the zero boundary.
+// LeaderCommit advertises the leader's committed index.
 //
-// This type does not define a wire encoding.
+// Entry and its command bytes are borrowed during synchronous processing.
+// An asynchronous admission boundary must copy and account for them before
+// retaining the request. A nil Entry represents an empty AppendEntries.
+//
+// This logical type does not define a wire encoding.
 type AppendEntries struct {
 	From         NodeID
 	To           NodeID
 	Term         Term
 	PrevLog      LogMetadata
 	LeaderCommit LogIndex
+	Entry        *Entry
 }
 
 // AppendEntriesResponse represents a logical response.
 //
-// RequestTerm and RequestPrevLog preserve request association. They are
-// logical driver metadata, not additional frozen wire fields.
+// RequestTerm, RequestPrevLog and RequestLastIndex preserve the original
+// request association. They are local metadata, not additional wire fields.
 //
-// Success confirms the requested previous-log position. It does not establish
-// commitment, application or authority to serve a linearizable read.
+// Success confirms the requested prefix through RequestLastIndex. It does
+// not establish commitment, application or linearizable read authority.
 type AppendEntriesResponse struct {
 	From           NodeID
 	To             NodeID
@@ -247,18 +286,45 @@ type AppendEntriesResponse struct {
 	RequestTerm    Term
 	RequestPrevLog LogMetadata
 	Success        bool
+
+	// RequestLastIndex is the original request's entry index, or its
+	// previous-log index when the request contained no entry.
+	// It is local association metadata, not a wire field.
+	RequestLastIndex LogIndex
 }
 
 func validateAppendEntries(request AppendEntries, cfg Config) error {
 	if err := validateSender(request.From, request.To, cfg); err != nil {
 		return err
 	}
+	return validateAppendEntriesFields(request)
+}
+
+// validateAppendEntriesFields checks representation without imposing inbound
+// routing. The caller separately validates the local/remote message direction.
+func validateAppendEntriesFields(request AppendEntries) error {
 	if request.Term == 0 ||
 		!validLogMetadata(request.PrevLog) ||
-		request.PrevLog.LastTerm > request.Term ||
-		request.LeaderCommit != 0 {
+		request.PrevLog.LastTerm > request.Term {
 		return ErrInvalidEvent
 	}
+
+	if request.Entry == nil {
+		return nil
+	}
+
+	// Check exhaustion before computing the following index.
+	if request.PrevLog.LastIndex == LogIndex(^uint64(0)) {
+		return ErrInvalidEvent
+	}
+	if err := validateEntry(*request.Entry, request.Term); err != nil {
+		return err
+	}
+	if request.Entry.Index != request.PrevLog.LastIndex+1 ||
+		request.Entry.Term < request.PrevLog.LastTerm {
+		return ErrInvalidEvent
+	}
+
 	return nil
 }
 
@@ -276,7 +342,17 @@ func validateAppendEntriesResponse(
 		return ErrInvalidEvent
 	}
 
-	// Request matching belongs to transition processing. An older request
-	// association must not hide a structurally valid higher responder term.
+	previous := response.RequestPrevLog.LastIndex
+	last := response.RequestLastIndex
+
+	// A request contains either no entry or exactly one successor entry.
+	if last != previous {
+		if previous == LogIndex(^uint64(0)) || last != previous+1 {
+			return ErrInvalidEvent
+		}
+	}
+
+	// Do not compare responder term with request term here.
+	// Higher-term information must reach transition processing.
 	return nil
 }

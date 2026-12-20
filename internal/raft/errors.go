@@ -12,6 +12,9 @@ var (
 	// ErrInvalidEvent identifies malformed logical input.
 	ErrInvalidEvent = errors.New("raft: invalid event")
 
+	// ErrNotLeader rejects local proposals without failing a healthy node.
+	ErrNotLeader = errors.New("raft: not leader")
+
 	// ErrUnknownPeer identifies an un-configured message sender.
 	ErrUnknownPeer = errors.New("raft: unknown peer")
 
@@ -35,4 +38,13 @@ var (
 
 	// ErrInvalidLog identifies an invalid log view supplied for construction.
 	ErrInvalidLog = errors.New("raft: invalid log view")
+
+	// ErrApplicationPending identifies blocked admission during application.
+	ErrApplicationPending = errors.New("raft: application pending")
+
+	// ErrApplicationFailed identifies unsuccessful state-machine application.
+	ErrApplicationFailed = errors.New("raft: application failed")
+
+	// ErrLogIndexExhausted identifies an impossible required log append.
+	ErrLogIndexExhausted = errors.New("raft: log index exhausted")
 )

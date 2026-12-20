@@ -8,8 +8,11 @@ import (
 )
 
 type raftDriverInput struct {
-	event   raft.Event
-	inbound *raftDriverInbound
+	event         raft.Event
+	inbound       *raftDriverInbound
+	owned         *ownedRaftAppendEntries
+	proposalOwned *ownedRaftProposal
+	localAppend   raftLocalAppend
 }
 
 // The owner retains this route through the complete effect chain.
@@ -20,9 +23,10 @@ type raftDriverInbound struct {
 }
 
 type raftDriverReply struct {
-	vote      raft.RequestVoteResponse
-	heartbeat raft.AppendEntriesResponse
-	err       error
+	vote        raft.RequestVoteResponse
+	heartbeat   raft.AppendEntriesResponse
+	localAppend raftLocalAppend
+	err         error
 }
 
 // HandleRequestVote admits one owned logical request and waits for its result.
@@ -50,6 +54,44 @@ func (d *raftDriver) HandleHeartbeat(
 	ctx context.Context,
 	request raft.AppendEntries,
 ) (raft.AppendEntriesResponse, error) {
+	// This admission path is restricted to scalar heartbeat requests.
+	// It does not acquire ownership of entry descriptors or command bytes.
+	if request.Entry != nil || request.LeaderCommit != 0 {
+		return raft.AppendEntriesResponse{}, raft.ErrInvalidEvent
+	}
+
+	input, err := d.admitRaftInbound(ctx, raft.Event{
+		Kind:          raft.EventAppendEntries,
+		AppendEntries: request,
+	})
+	if err != nil {
+		return raft.AppendEntriesResponse{}, err
+	}
+	reply := d.waitRaftInbound(input)
+	if reply.err != nil {
+		return raft.AppendEntriesResponse{}, reply.err
+	}
+	return reply.heartbeat, nil
+}
+
+// HandleAppendEntries admits an independently owned replication request.
+// Cancellation abandons the waiter, not the admitted operation's ownership.
+func (d *raftDriver) HandleAppendEntries(
+	ctx context.Context,
+	request raft.AppendEntries,
+) (raft.AppendEntriesResponse, error) {
+	if ctx == nil {
+		return raft.AppendEntriesResponse{}, errInvalidDriverOptions
+	}
+	if err := ctx.Err(); err != nil {
+		return raft.AppendEntriesResponse{}, err
+	}
+	if d == nil {
+		return raft.AppendEntriesResponse{}, errDriverUnavailable
+	}
+	if d.options.Budget == nil {
+		return raft.AppendEntriesResponse{}, errInvalidDriverOptions
+	}
 	input, err := d.admitRaftInbound(ctx, raft.Event{
 		Kind:          raft.EventAppendEntries,
 		AppendEntries: request,
@@ -94,9 +136,58 @@ func (d *raftDriver) admitRaftInbound(
 	if d.persistPending || len(d.inputs) == cap(d.inputs) {
 		return raftDriverInput{}, errDriverBusy
 	}
+	if err := ctx.Err(); err != nil {
+		return raftDriverInput{}, err
+	}
+	switch event.Kind {
+	case raft.EventRequestVote, raft.EventAppendEntries:
+	case raft.EventProposeCommand:
+		if event.Proposal == nil || len(event.Proposal.Command) == 0 || len(event.Proposal.Command) > raft.MaxEntryCommandSize {
+			return raftDriverInput{}, raft.ErrInvalidEvent
+		}
+		if d.options.Budget == nil {
+			return raftDriverInput{}, errInvalidDriverOptions
+		}
+		if _, ok := d.store.(raftBatchStore); !ok {
+			return raftDriverInput{}, errInvalidDriverOptions
+		}
+		if d.snapshot.Role != raft.RoleLeader {
+			return raftDriverInput{}, raft.ErrNotLeader
+		}
+	default:
+		return raftDriverInput{}, raft.ErrInvalidEvent
+	}
+
+	// Bound allocation by queue capacity before copying. The lifecycle lock
+	// serializes producers through the copy and publication; no I/O occurs.
+	var owned *ownedRaftAppendEntries
+	var proposalOwned *ownedRaftProposal
+	if event.Kind == raft.EventAppendEntries && event.AppendEntries.Entry != nil {
+		var err error
+		owned, err = copyRaftAppendEntries(event.AppendEntries, d.options.Budget)
+		if err != nil {
+			return raftDriverInput{}, err
+		}
+		event.AppendEntries = owned.request
+	}
+	if event.Kind == raft.EventProposeCommand {
+		var err error
+		proposalOwned, err = copyRaftProposal(event.Proposal.Command, d.options.Budget)
+		if err != nil {
+			return raftDriverInput{}, err
+		}
+		event.Proposal = &proposalOwned.proposal
+	}
+	if err := ctx.Err(); err != nil {
+		owned.Close()
+		proposalOwned.Close()
+		return raftDriverInput{}, err
+	}
 
 	input := raftDriverInput{
-		event: event,
+		event:         event,
+		owned:         owned,
+		proposalOwned: proposalOwned,
 		inbound: &raftDriverInbound{
 			ctx:    ctx,
 			result: make(chan raftDriverReply, 1),
@@ -106,6 +197,7 @@ func (d *raftDriver) admitRaftInbound(
 	case d.inputs <- input:
 		return input, nil
 	default:
+		input.releaseOwnership()
 		return raftDriverInput{}, errDriverBusy
 	}
 }
@@ -153,6 +245,7 @@ func (d *raftDriver) rejectQueuedRaftInputsLocked(cause error) error {
 	for {
 		select {
 		case input := <-d.inputs:
+			input.releaseOwnership()
 			if input.inbound != nil {
 				result = errors.Join(result, completeRaftInbound(
 					input.inbound, raftDriverReply{err: cause},
@@ -165,6 +258,10 @@ func (d *raftDriver) rejectQueuedRaftInputsLocked(cause error) error {
 }
 
 func (d *raftDriver) processRaftInput(input raftDriverInput) error {
+	// Includes the entire synchronous persistence and completion effect chain.
+	// Waiting callers must never release this ownership.
+	defer input.releaseOwnership()
+
 	if input.inbound == nil {
 		switch input.event.Kind {
 		case raft.EventRequestVoteResponse, raft.EventAppendEntriesResponse:
@@ -194,9 +291,13 @@ func (d *raftDriver) processRaftInput(input raftDriverInput) error {
 
 // stepRaftInput is called only by the owner, including direct logical ticks.
 func (d *raftDriver) stepRaftInput(input raftDriverInput) error {
-	timeout, err := selectRaftElectionTimeout(d.options)
-	if err != nil {
-		return d.failRaftInput(input, err)
+	event := input.event
+	if event.Kind != raft.EventProposeCommand {
+		timeout, err := selectRaftElectionTimeout(d.options)
+		if err != nil {
+			return d.failRaftInput(input, err)
+		}
+		event.NextElectionTimeoutTicks = timeout
 	}
 
 	// Last cancellation check before beginning this core transition.
@@ -205,8 +306,6 @@ func (d *raftDriver) stepRaftInput(input raftDriverInput) error {
 			return completeRaftInbound(input.inbound, raftDriverReply{err: err})
 		}
 	}
-	event := input.event
-	event.NextElectionTimeoutTicks = timeout
 	effects, stepErr := d.node.Step(event)
 
 	if stepErr != nil {
@@ -217,8 +316,10 @@ func (d *raftDriver) stepRaftInput(input raftDriverInput) error {
 		d.mu.Lock()
 		ready := d.snapshot.Lifecycle == raft.LifecycleReady
 		d.mu.Unlock()
+		proposalRejection := input.event.Kind == raft.EventProposeCommand &&
+			(errors.Is(stepErr, raft.ErrNotLeader) || errors.Is(stepErr, raft.ErrLogIndexExhausted))
 		if input.inbound != nil && ready && (errors.Is(stepErr, raft.ErrInvalidEvent) ||
-			errors.Is(stepErr, raft.ErrUnknownPeer)) {
+			errors.Is(stepErr, raft.ErrUnknownPeer) || proposalRejection) {
 			return completeRaftInbound(
 				input.inbound, raftDriverReply{err: stepErr},
 			)
@@ -252,6 +353,9 @@ func (d *raftDriver) executeRaftEffects(input raftDriverInput, effects []raft.Ef
 		}
 	}
 	if input.inbound != nil {
+		if input.event.Kind == raft.EventProposeCommand {
+			return d.deliverRaftLocalAppend(input, effects)
+		}
 		if len(effects) != 1 {
 			return d.failRaftInput(input, errDriverInvariant)
 		}
@@ -292,11 +396,16 @@ func (d *raftDriver) deliverRaftReplyEffect(
 	case raft.EffectSendAppendEntriesResponse:
 		request := input.event.AppendEntries
 		response := effect.AppendEntriesResponse
+		requestLastIndex := request.PrevLog.LastIndex
+		if request.Entry != nil {
+			requestLastIndex = request.Entry.Index
+		}
 		if input.event.Kind != raft.EventAppendEntries ||
 			response.From != request.To ||
 			response.To != request.From ||
 			response.RequestTerm != request.Term ||
 			response.RequestPrevLog != request.PrevLog ||
+			response.RequestLastIndex != requestLastIndex ||
 			response.Term == 0 {
 			return d.failRaftInput(input, errDriverInvariant)
 		}

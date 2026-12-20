@@ -16,10 +16,16 @@ The standalone database supports PUT, GET, DELETE and CAS, with session sequenci
 
 Diagnostic peer communication supports bounded TCP frames, persistent connections, request correlation, deadlines, cancellation, reconnect backoff and coordinated shutdown. Echo communication is implemented independently of database operations.
 
-The deterministic Raft core implements elections, term changes, durable-vote barriers and restricted heartbeats. Hard-state storage uses checksummed immutable generations and staged recovery. A single-owner driver connects the core to persistence and peer communication.
+The deterministic Raft core implements elections, term changes, persistence barriers, one-entry AppendEntries, conflict backtracking and majority commitment with the current-term restriction. Leaders persist a no-op after election. A single-owner driver coordinates persistence, peer workers and ordered application.
 
-Election-only node composition now includes TCP vote and heartbeat exchanges, bounded dispatch, startup, recovery and coordinated shutdown. These nodes use dedicated directories and an empty log. They do not replicate or serve database commands. The human reports passing the requested integration and race checks, including the supplied election/failover/restart checks. The latest report was not independently executed or accompanied by raw output.
+Separate election-only and replication coordinators provide startup, recovery, bounded TCP dispatch and coordinated shutdown. Replicated storage uses checksummed hard-state generations and an append-only journal that can replace a logical uncommitted suffix. Recovery restores the log before activation. It does not infer commitment from durable entries.
 
-Earlier unit, race, fault-injection and process-restart checks are reported passing on native Windows and Ubuntu WSL2, with persistent-storage checks run on WSL2's Linux filesystem. Log replication, snapshots, the network database API, daemon and CLI remain unimplemented. Native Windows persistence is unsupported.
+KV application is opt-in. It applies committed commands in order, handles duplicates and deterministic rejections, and skips Raft no-ops. After restart, KV begins empty and is rebuilt only after Raft re-establishes commitment. Deterministic rejections retain the existing KV semantics and are not cached as session results.
+
+The private driver supports bounded concurrent local proposals. Its term/index receipt confirms local durability only. It does not acknowledge a committed or applied client operation.
+
+The human reports passing the supplied portable checks and Linux integration and race checks. These include deterministic replication safety cases, three-node no-op commitment, follower catch-up, concurrent KV commands, and full-cluster restart with rebuilt state comparison. These results were not independently rerun during the latest review. Exhaustive fault simulation, replicated multi-process crash coverage and client linearizability remain unverified. Native Windows persistence is unsupported.
+
+Client request admission and result delivery, the network database API, snapshots, the daemon and CLI remain unimplemented. The replication coordinator does not expose client operations or linearizable reads.
 
 The current implementation is not ready for production deployment or untrusted networks. Physical power-loss durability and total process-memory bounds have not been established.

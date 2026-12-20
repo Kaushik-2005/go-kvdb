@@ -104,8 +104,31 @@ func (d *raftDriver) runOwnerWithTimer(timer raftDriverTimer) error {
 				return err
 			}
 			d.resumeRaftTicks()
-			continue
 		default:
+		}
+
+		applied, err := d.applyOneRaftEntry()
+		if err != nil {
+			return err
+		}
+		if applied {
+			// Serve at most one queued message between applications. A ready
+			// timer is checked at the start of every turn. Do not wait for a
+			// future tick when committed work remains and the queue is empty.
+			select {
+			case <-d.stop:
+				return nil
+			default:
+			}
+			select {
+			case input := <-d.inputs:
+				if err := d.processRaftInput(input); err != nil {
+					return err
+				}
+			default:
+			}
+			d.resumeRaftTicks()
+			continue
 		}
 
 		select {

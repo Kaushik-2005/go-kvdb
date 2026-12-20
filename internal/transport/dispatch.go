@@ -18,8 +18,17 @@ type RequestHandler interface {
 	HandleRequest(context.Context, protocol.Frame, []byte) (int, error)
 }
 
+// AppendEntriesHandler explicitly opts a handler into full AppendEntries.
+// Both methods borrow request payloads and destination buffers until return.
+// An asynchronous consumer must copy retained command bytes before returning.
+type AppendEntriesHandler interface {
+	RequestHandler
+	HandleAppendEntries(context.Context, protocol.Frame, []byte) (int, error)
+}
+
 // ListenRaft explicitly enables election request dispatch in addition to Echo.
-// The endpoint borrows handler and never closes it.
+// Full AppendEntries dispatch requires the optional AppendEntriesHandler
+// capability. The endpoint borrows handler and never closes it.
 func ListenRaft(opts Options, handler RequestHandler) (*Endpoint, error) {
 	if handler == nil {
 		return nil, ErrInvalidArgument
@@ -49,6 +58,10 @@ func validateExchange(requestType, responseType protocol.MessageType, payload []
 		if responseType != protocol.MessageHeartbeatResponse {
 			return 0, ErrUnexpectedMessage
 		}
+	case protocol.MessageAppendEntriesRequest:
+		if responseType != protocol.MessageAppendEntriesResponse {
+			return 0, ErrUnexpectedMessage
+		}
 	default:
 		return 0, ErrUnexpectedMessage
 	}
@@ -72,8 +85,33 @@ func validateRaftPayload(kind protocol.MessageType, payload []byte) error {
 	case protocol.MessageHeartbeatResponse:
 		_, err := protocol.DecodeHeartbeatResponsePayload(payload)
 		return err
+	case protocol.MessageAppendEntriesRequest:
+		_, err := protocol.DecodeAppendEntriesRequestPayloadView(payload)
+		return err
+	case protocol.MessageAppendEntriesResponse:
+		_, err := protocol.DecodeAppendEntriesResponsePayload(payload)
+		return err
 	default:
 		return ErrUnexpectedMessage
+	}
+}
+
+// The immutable handler capability is checked before payload reservation.
+func (e *Endpoint) acceptsRequest(kind protocol.MessageType) bool {
+	if kind == protocol.MessageEchoRequest {
+		return true
+	}
+	if e.handler == nil {
+		return false
+	}
+	switch kind {
+	case protocol.MessageRequestVote, protocol.MessageHeartbeatRequest:
+		return true
+	case protocol.MessageAppendEntriesRequest:
+		_, enabled := e.handler.(AppendEntriesHandler)
+		return enabled
+	default:
+		return false
 	}
 }
 
@@ -88,13 +126,27 @@ func (e *Endpoint) respondRequest(conn net.Conn, received *ReceivedFrame) error 
 	if e.handler == nil {
 		return ErrUnexpectedMessage
 	}
+	var responseType protocol.MessageType
+	var appendHandler AppendEntriesHandler
+	switch request.Type {
+	case protocol.MessageRequestVote:
+		responseType = protocol.MessageRequestVoteResponse
+	case protocol.MessageHeartbeatRequest:
+		responseType = protocol.MessageHeartbeatResponse
+	case protocol.MessageAppendEntriesRequest:
+		var enabled bool
+		appendHandler, enabled = e.handler.(AppendEntriesHandler)
+		if !enabled {
+			return ErrUnexpectedMessage
+		}
+		responseType = protocol.MessageAppendEntriesResponse
+	default:
+		return ErrUnexpectedMessage
+	}
 	if err := validateRaftPayload(request.Type, request.Payload); err != nil {
 		return err
 	}
-	responseType := protocol.MessageRequestVoteResponse
-	if request.Type == protocol.MessageHeartbeatRequest {
-		responseType = protocol.MessageHeartbeatResponse
-	}
+	// All supported Raft responses have a fixed 16-byte payload.
 	reservation, err := e.opts.Budget.Acquire(protocol.RequestVoteResponsePayloadSize)
 	if err != nil {
 		return err
@@ -103,7 +155,12 @@ func (e *Endpoint) respondRequest(conn net.Conn, received *ReceivedFrame) error 
 	var payload [protocol.RequestVoteResponsePayloadSize]byte
 	// Bound handler admission and waiting separately from header/payload I/O.
 	ctx, cancel := context.WithTimeout(e.shutdownCtx, e.opts.ExchangeTimeout)
-	n, err := e.handler.HandleRequest(ctx, request, payload[:])
+	var n int
+	if appendHandler != nil {
+		n, err = appendHandler.HandleAppendEntries(ctx, request, payload[:])
+	} else {
+		n, err = e.handler.HandleRequest(ctx, request, payload[:])
+	}
 	cause := ctx.Err()
 	cancel()
 	if err != nil {

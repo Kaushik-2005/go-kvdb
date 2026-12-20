@@ -5,7 +5,8 @@ package raft
 // Node is single-owner. Its caller must serialize all method calls.
 // It must not be copied after construction.
 //
-// Node borrows an immutable LogView and owns no external handles.
+// Node borrows a LogView under its controlled-update contract and owns no
+// external handles.
 // Construction performs no I/O. There is no Close method.
 type Node struct {
 	noCopy raftNoCopy
@@ -22,12 +23,12 @@ type Node struct {
 
 // NewNode constructs a ready follower from validated recovery inputs.
 //
-// The caller obtains recovered HardState and a validated immutable log
-// view from the appropriate recovery implementation. The caller retains
-// ownership of the view and keeps it unchanged for the node's lifetime.
+// The caller obtains recovered HardState and a validated log view from the
+// appropriate recovery implementation. The caller retains ownership and
+// follows LogView's controlled-update contract.
 //
 // Construction validates log boundaries without scanning every entry.
-// It does not prove that the provider will remain immutable.
+// It does not prove that the provider will follow the update contract.
 //
 // Incarnation must be fresh within the driver's completion-routing domain.
 // NewNode cannot independently establish that freshness.

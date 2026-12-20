@@ -86,6 +86,14 @@ func (c *raftProtocolClient) Heartbeat(ctx context.Context, request raft.AppendE
 	if err := c.validateCall(ctx, request.From, request.To); err != nil {
 		return raft.AppendEntriesResponse{}, err
 	}
+
+	// The frozen heartbeat payload cannot represent entries or commitment.
+	if request.Entry != nil || request.LeaderCommit != 0 {
+		return raft.AppendEntriesResponse{}, errors.Join(
+			errDriverInvariant,
+			errors.New("replication requires an AppendEntries wire format."),
+		)
+	}
 	const capacity = protocol.HeartbeatRequestPayloadSize + protocol.HeartbeatResponsePayloadSize
 	reservation, err := c.budget.Acquire(capacity)
 	if err != nil {
@@ -113,8 +121,13 @@ func (c *raftProtocolClient) Heartbeat(ctx context.Context, request raft.AppendE
 		return raft.AppendEntriesResponse{}, errors.Join(errDriverInvariant, err)
 	}
 	return raft.AppendEntriesResponse{
-		From: request.To, To: request.From, Term: raft.Term(response.Term),
-		RequestTerm: request.Term, RequestPrevLog: request.PrevLog, Success: response.Success,
+		From:             request.To,
+		To:               request.From,
+		Term:             raft.Term(response.Term),
+		RequestTerm:      request.Term,
+		RequestPrevLog:   request.PrevLog,
+		RequestLastIndex: request.PrevLog.LastIndex,
+		Success:          response.Success,
 	}, nil
 }
 
