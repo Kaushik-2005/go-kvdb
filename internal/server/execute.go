@@ -15,6 +15,8 @@ import (
 type OperationalCode string
 
 const (
+	// CodeNotLeader identifies a known nonleader rejection before proposal.
+	CodeNotLeader OperationalCode = "NOT_LEADER"
 	// CodeOverloaded identifies temporary local admission exhaustion.
 	CodeOverloaded OperationalCode = "OVERLOADED"
 	// CodeUnavailable identifies an operation the server cannot process.

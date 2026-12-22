@@ -1,4 +1,4 @@
-// Package transport provides bounded peer-message stream operations.
+// Package transport provides bounded client and peer stream operations.
 package transport
 
 import (

@@ -1,4 +1,4 @@
-// Package protocol defines bounded peer-message wire encodings.
+// Package protocol defines bounded client and peer wire encodings.
 package protocol
 
 import (

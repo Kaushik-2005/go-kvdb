@@ -294,6 +294,11 @@ type raftDriver struct {
 	// Constructed once. Producers use mu for admission.
 	inputs chan raftDriverInput
 
+	// The registry is owner-only. Tokens cover complete Submit lifetimes.
+	pendingResults *raftPendingResults
+	resultSlots    chan struct{}
+	resultWait     sync.WaitGroup
+
 	peerJobs [2]chan raftDriverPeerJob
 	peerWork sync.WaitGroup
 
@@ -322,19 +327,25 @@ func newRaftDriver(
 		return nil, err
 	}
 
+	pendingResults, err := newRaftPendingResults(preparation.options.MaxQueuedEvents)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &raftDriver{
-		options:     preparation.options,
-		node:        preparation.node,
-		store:       store,
-		peers:       peers,
-		remotePeers: preparation.remotePeers,
-		phase:       driverConstructed,
-		snapshot:    preparation.snapshot,
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
-		shutdownCtx: ctx,
-		cancel:      cancel,
+		pendingResults: pendingResults,
+		resultSlots:    make(chan struct{}, int(preparation.options.MaxQueuedEvents)),
+		options:        preparation.options,
+		node:           preparation.node,
+		store:          store,
+		peers:          peers,
+		remotePeers:    preparation.remotePeers,
+		phase:          driverConstructed,
+		snapshot:       preparation.snapshot,
+		stop:           make(chan struct{}),
+		done:           make(chan struct{}),
+		shutdownCtx:    ctx,
+		cancel:         cancel,
 		peerJobs: [2]chan raftDriverPeerJob{
 			make(chan raftDriverPeerJob),
 			make(chan raftDriverPeerJob),
@@ -386,6 +397,7 @@ func (d *raftDriver) runOwner() error {
 func (d *raftDriver) ownerMain(owner func() error) {
 	d.startRaftPeerWorkers()
 	err := owner()
+	err = errors.Join(err, d.pendingResults.close())
 
 	d.mu.Lock()
 	if err == nil && !d.stopClosed {
@@ -411,6 +423,9 @@ func (d *raftDriver) ownerMain(owner func() error) {
 	// Cancellation runs outside lifecycle bookkeeping.
 	cancel()
 	d.peerWork.Wait()
+	// Admission stopped under mu before this wait. Admitted Submit callers
+	// registered under that same lifecycle boundary and must release results.
+	d.resultWait.Wait()
 
 	d.mu.Lock()
 	close(d.done)
@@ -428,7 +443,7 @@ func (d *raftDriver) publishCoreSnapshot() error {
 	d.snapshot = snapshot
 	d.persistPending = snapshot.Lifecycle == raft.LifecyclePersistencePending
 	d.mu.Unlock()
-	return nil
+	return d.reconcileRaftResults(snapshot)
 }
 
 // Inspect returns the last independently owned published snapshot.

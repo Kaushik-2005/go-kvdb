@@ -18,8 +18,9 @@ type raftDriverInput struct {
 // The owner retains this route through the complete effect chain.
 // Waiting callers never close its completion channel.
 type raftDriverInbound struct {
-	ctx    context.Context
-	result chan raftDriverReply
+	ctx       context.Context
+	result    chan raftDriverReply
+	operation *raftResultOperation
 }
 
 type raftDriverReply struct {
@@ -110,6 +111,14 @@ func (d *raftDriver) admitRaftInbound(
 	ctx context.Context,
 	event raft.Event,
 ) (raftDriverInput, error) {
+	return d.admitRaftInboundWithResult(ctx, event, false)
+}
+
+func (d *raftDriver) admitRaftInboundWithResult(
+	ctx context.Context,
+	event raft.Event,
+	wantResult bool,
+) (raftDriverInput, error) {
 	if ctx == nil {
 		return raftDriverInput{}, errInvalidDriverOptions
 	}
@@ -118,6 +127,9 @@ func (d *raftDriver) admitRaftInbound(
 	}
 	if d == nil {
 		return raftDriverInput{}, errDriverUnavailable
+	}
+	if wantResult && event.Kind != raft.EventProposeCommand {
+		return raftDriverInput{}, raft.ErrInvalidEvent
 	}
 
 	d.mu.Lock()
@@ -154,6 +166,13 @@ func (d *raftDriver) admitRaftInbound(
 		if d.snapshot.Role != raft.RoleLeader {
 			return raftDriverInput{}, raft.ErrNotLeader
 		}
+		if wantResult {
+			applier, ok := d.options.Applier.(raftResultApplier)
+			if !ok || nilRaftDriverDependency(applier) ||
+				d.pendingResults == nil || d.resultSlots == nil {
+				return raftDriverInput{}, errInvalidDriverOptions
+			}
+		}
 	default:
 		return raftDriverInput{}, raft.ErrInvalidEvent
 	}
@@ -162,6 +181,7 @@ func (d *raftDriver) admitRaftInbound(
 	// serializes producers through the copy and publication; no I/O occurs.
 	var owned *ownedRaftAppendEntries
 	var proposalOwned *ownedRaftProposal
+	var operation *raftResultOperation
 	if event.Kind == raft.EventAppendEntries && event.AppendEntries.Entry != nil {
 		var err error
 		owned, err = copyRaftAppendEntries(event.AppendEntries, d.options.Budget)
@@ -171,16 +191,38 @@ func (d *raftDriver) admitRaftInbound(
 		event.AppendEntries = owned.request
 	}
 	if event.Kind == raft.EventProposeCommand {
-		var err error
-		proposalOwned, err = copyRaftProposal(event.Proposal.Command, d.options.Budget)
-		if err != nil {
-			return raftDriverInput{}, err
+		if wantResult {
+			prepared, rejection, err := newRaftResultOperation(
+				ctx, event.Proposal.Command, d.options.Budget, d.resultSlots,
+			)
+			if err != nil {
+				return raftDriverInput{}, err
+			}
+			if rejection.Code != "" {
+				// Submit already validated the caller's stable command.
+				return raftDriverInput{}, errDriverInvariant
+			}
+			operation = prepared
+			// The operation owns the bytes and reservation. This descriptor
+			// borrows them through the synchronous persistence effect chain.
+			proposalOwned = &ownedRaftProposal{
+				proposal: raft.CommandProposal{Command: operation.owned.command},
+			}
+		} else {
+			var err error
+			proposalOwned, err = copyRaftProposal(event.Proposal.Command, d.options.Budget)
+			if err != nil {
+				return raftDriverInput{}, err
+			}
 		}
 		event.Proposal = &proposalOwned.proposal
 	}
 	if err := ctx.Err(); err != nil {
 		owned.Close()
 		proposalOwned.Close()
+		if operation != nil {
+			err = errors.Join(err, operation.discard(err))
+		}
 		return raftDriverInput{}, err
 	}
 
@@ -189,16 +231,24 @@ func (d *raftDriver) admitRaftInbound(
 		owned:         owned,
 		proposalOwned: proposalOwned,
 		inbound: &raftDriverInbound{
-			ctx:    ctx,
-			result: make(chan raftDriverReply, 1),
+			ctx:       ctx,
+			result:    make(chan raftDriverReply, 1),
+			operation: operation,
 		},
 	}
 	select {
 	case d.inputs <- input:
+		if operation != nil {
+			d.resultWait.Add(1)
+		}
 		return input, nil
 	default:
 		input.releaseOwnership()
-		return raftDriverInput{}, errDriverBusy
+		cause := error(errDriverBusy)
+		if operation != nil {
+			cause = errors.Join(cause, operation.discard(cause))
+		}
+		return raftDriverInput{}, cause
 	}
 }
 
@@ -228,7 +278,18 @@ func completeRaftInbound(
 	route *raftDriverInbound,
 	reply raftDriverReply,
 ) error {
-	if route == nil || route.result == nil {
+	if route == nil {
+		return errDriverInvariant
+	}
+	if route.operation != nil {
+		if reply.err == nil {
+			return errors.Join(errDriverInvariant, route.operation.finish(
+				raftAppliedResult{}, errDriverInvariant,
+			))
+		}
+		return route.operation.finish(raftAppliedResult{}, reply.err)
+	}
+	if route.result == nil {
 		return errDriverInvariant
 	}
 	select {
@@ -306,6 +367,9 @@ func (d *raftDriver) stepRaftInput(input raftDriverInput) error {
 			return completeRaftInbound(input.inbound, raftDriverReply{err: err})
 		}
 	}
+	if err := d.beginRaftResultInput(input); err != nil {
+		return d.failRaftInput(input, err)
+	}
 	effects, stepErr := d.node.Step(event)
 
 	if stepErr != nil {
@@ -320,6 +384,13 @@ func (d *raftDriver) stepRaftInput(input raftDriverInput) error {
 			(errors.Is(stepErr, raft.ErrNotLeader) || errors.Is(stepErr, raft.ErrLogIndexExhausted))
 		if input.inbound != nil && ready && (errors.Is(stepErr, raft.ErrInvalidEvent) ||
 			errors.Is(stepErr, raft.ErrUnknownPeer) || proposalRejection) {
+			if proposalRejection && input.inbound.operation != nil {
+				// These core rejections do not start persistence.
+				operation := input.inbound.operation
+				operation.mu.Lock()
+				operation.started = false
+				operation.mu.Unlock()
+			}
 			return completeRaftInbound(
 				input.inbound, raftDriverReply{err: stepErr},
 			)

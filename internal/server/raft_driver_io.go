@@ -100,6 +100,10 @@ func (d *raftDriver) persistRaftInput(
 	if persistErr == nil {
 		input.localAppend, persistErr = captureRaftLocalAppend(input, batch, pending)
 	}
+	if persistErr == nil && input.inbound != nil && input.inbound.operation != nil {
+		operation := input.inbound.operation
+		persistErr = operation.registry.bind(operation.pending, input.localAppend)
+	}
 
 	var confirmed raft.HardState
 	if persistErr == nil {

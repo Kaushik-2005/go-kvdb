@@ -20,8 +20,9 @@ import (
 // must be fresh within the persistence-completion routing domain.
 //
 // Writer limits and MaxLogCommandBytes are explicit local capacities, not
-// throughput targets. Writer.Budget and Transport.Budget must be nil: the
-// coordinator creates and shares one budget. Transport peers must identify
+// throughput targets. Writer.Budget, Transport.Budget and Client.Budget (when
+// configured) must be nil. The coordinator creates and shares one budget.
+// Transport peers must identify
 // exactly the two remote members. Membership is trusted configuration; the
 // replicated journal does not independently persist or validate membership.
 type ReplicationNodeOptions struct {
@@ -32,6 +33,11 @@ type ReplicationNodeOptions struct {
 
 	Transport transport.Options
 	Writer    wal.RaftWriterOptions
+
+	// Client opts into a separate database listener and requires KV application.
+	// Nil preserves peer-only operation. Options are copied during construction;
+	// callers must not mutate them concurrently with construction.
+	Client *transport.ClientServerOptions
 
 	TickInterval           time.Duration
 	RPCTimeout             time.Duration
@@ -46,7 +52,9 @@ type ReplicationNodeOptions struct {
 	// EnableKVApplication applies committed commands using the existing KV
 	// profile. False preserves replication-only operation. The profile is a
 	// trusted configuration/implementation contract, not a persisted selector.
-	// No client API or live KV inspection is exposed by enabling this option.
+	// Execute requires this option. It submits canonical commands through
+	// Raft; it does not expose direct KV inspection. Client independently opts
+	// into network command execution.
 	EnableKVApplication bool
 
 	// Optional deterministic selector, exclusively called during construction
@@ -55,14 +63,16 @@ type ReplicationNodeOptions struct {
 }
 
 // ReplicationNode owns replicated storage, a private logical log, a driver,
-// and peer transport. It exposes consensus inspection, not a client API or
-// linearizable read authority. KV application is explicitly opt-in.
+// and peer transport. It exposes consensus inspection and, with KV application
+// enabled, logged command execution. A separate client listener is opt-in;
+// there is no direct KV read API. KV application is explicitly opt-in.
 // Methods may be called concurrently after successful construction.
 type ReplicationNode struct {
 	noCopy serverNoCopy
 
 	driver   *raftDriver
 	endpoint *transport.Endpoint
+	client   *transport.ClientServer
 	state    *storage.ReplicatedStorage
 	log      *raftLogBuffer
 	kvState  *kv.State
@@ -87,6 +97,9 @@ func OpenReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 }
 
 func prepareReplicationNode(opts ReplicationNodeOptions) (raftDriverOptions, error) {
+	if opts.Client != nil && (!opts.EnableKVApplication || opts.Client.Budget != nil) {
+		return raftDriverOptions{}, errInvalidDriverOptions
+	}
 	w := opts.Writer
 	maxInt := uint64(^uint(0) >> 1)
 	if w.Budget != nil || opts.MaxLogCommandBytes == 0 ||
@@ -123,6 +136,10 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if opts.Client != nil {
+		copied := *opts.Client
+		opts.Client = &copied
 	}
 	driverOptions, err := prepareReplicationNode(opts)
 	if err != nil {
@@ -169,6 +186,19 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 	if err != nil {
 		return nil, err
 	}
+	// Bind both listeners before storage mutation. A separate readiness gate
+	// prevents client callbacks from reading driver fields during construction.
+	var clientReady atomic.Bool
+	if opts.Client != nil {
+		clientOptions := *opts.Client
+		clientOptions.Budget = budget
+		node.client, err = transport.ListenClient(clientOptions, &replicationClientHandler{
+			ready: &clientReady, execute: node.Execute,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	storageOptions := storage.ReplicatedOptions{
 		DatabaseID: opts.DatabaseID, NodeID: uint64(opts.LocalID), Writer: opts.Writer,
 	}
@@ -207,6 +237,7 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	clientReady.Store(true)
 	return node, nil
 }
 
@@ -279,8 +310,9 @@ func (n *ReplicationNode) Inspect() (raft.Snapshot, error) {
 	return n.driver.Inspect()
 }
 
-// Close joins the driver and its persistence/workers, closes transport,
-// releases KV state and the logical log, then closes storage and directory
+// Close stops client admission and joins handlers, then joins the driver and
+// its persistence/workers, closes peer transport, releases KV state and the
+// logical log, then closes storage and directory
 // ownership. KV state must outlive the driver's last application completion.
 // Concurrent and repeated callers observe the same cleanup result.
 func (n *ReplicationNode) Close() error {
@@ -288,6 +320,7 @@ func (n *ReplicationNode) Close() error {
 		return nil
 	}
 	n.once.Do(func() {
+		n.closeErr = errors.Join(n.closeErr, n.client.Close())
 		n.closeErr = errors.Join(n.closeErr, n.driver.Close())
 		n.closeErr = errors.Join(n.closeErr, n.endpoint.Close())
 		n.kvState.Close()

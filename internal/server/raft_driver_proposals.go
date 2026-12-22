@@ -101,10 +101,22 @@ func (d *raftDriver) deliverRaftLocalAppend(input raftDriverInput, effects []raf
 			return d.failRaftInput(input, err)
 		}
 	}
-	reply := raftDriverReply{localAppend: input.localAppend}
 	d.mu.Lock()
 	running := d.phase == driverRunning && !d.stopClosed
 	d.mu.Unlock()
+	if operation := input.inbound.operation; operation != nil {
+		if !running {
+			return operation.finish(raftAppliedResult{}, errDriverUnavailable)
+		}
+		if err := input.inbound.ctx.Err(); err != nil {
+			return operation.finish(raftAppliedResult{}, err)
+		}
+		// Only now can reconciliation retire this operation. The active
+		// persistence/effect chain needed its buffers until this point.
+		operation.pending.waiting = true
+		return nil
+	}
+	reply := raftDriverReply{localAppend: input.localAppend}
 	if !running {
 		reply = raftDriverReply{err: errDriverUnavailable}
 	} else if err := input.inbound.ctx.Err(); err != nil {

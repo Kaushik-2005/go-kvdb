@@ -15,6 +15,13 @@ type raftEntryApplier interface {
 	ApplyCommitted(raft.Entry) error
 }
 
+// raftResultApplier captures outcomes into pre-reserved owner storage.
+// It follows the same single-owner and borrowed-entry contract as the applier.
+type raftResultApplier interface {
+	raftEntryApplier
+	ApplyCommittedResult(raft.Entry, []byte) (raftAppliedResult, error)
+}
+
 // applyOneRaftEntry executes at most one complete application transaction.
 // It is owner-only. Completion bypasses the ordinary queue and must finish
 // even if shutdown begins after this operation is admitted.
@@ -79,9 +86,25 @@ func (d *raftDriver) applyOneRaftEntry() (bool, error) {
 	// Inspection remains independent of a blocked applier and exposes the
 	// exact pending index. Lifecycle locks never cover the callback.
 	applyErr = errors.Join(applyErr, d.publishCoreSnapshot())
+	var pending *raftPendingResult
+	var outcome raftAppliedResult
 	if applyErr == nil && entry.Kind == raft.EntryCommand {
 		entry.Command = entry.Command[:len(entry.Command):len(entry.Command)]
-		applyErr = d.options.Applier.ApplyCommitted(entry)
+		if d.pendingResults != nil {
+			pending, applyErr = d.pendingResults.matching(entry)
+		}
+		if applyErr == nil {
+			if pending == nil {
+				applyErr = d.options.Applier.ApplyCommitted(entry)
+			} else {
+				applier, ok := d.options.Applier.(raftResultApplier)
+				if !ok || pending.operation == nil {
+					applyErr = errDriverInvariant
+				} else {
+					outcome, applyErr = applier.ApplyCommittedResult(entry, pending.owned.result)
+				}
+			}
+		}
 	}
 	completion := raft.Event{Kind: raft.EventApplicationSucceeded, ApplicationIndex: index}
 	if applyErr != nil {
@@ -96,6 +119,13 @@ func (d *raftDriver) applyOneRaftEntry() (bool, error) {
 			cause = errors.Join(cause, errDriverInvariant)
 		}
 		return false, d.failRaftInput(raftDriverInput{}, cause)
+	}
+	// Snapshot publication may already have retired a canceled waiter.
+	// Otherwise, delivery follows successful Raft application completion.
+	if pending != nil && d.pendingResults.contains(pending) {
+		if err := pending.operation.finish(outcome, nil); err != nil {
+			return false, d.failRaftInput(raftDriverInput{}, err)
+		}
 	}
 	return true, nil
 }
