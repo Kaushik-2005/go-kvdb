@@ -34,6 +34,8 @@ type raftLogBuffer struct {
 	maxCommandBytes uint64
 	pending         *raftLogReplacement
 	closed          bool
+
+	boundary raft.LogMetadata
 }
 
 // raftLogReplacement owns one prepared entry until installation or abort.
@@ -80,11 +82,13 @@ func (l *raftLogBuffer) live() bool {
 	return l != nil && !l.closed && l.slotsLease != nil
 }
 
-// Metadata returns the last confirmed position.
-// Closed or uninitialized buffers return the empty boundary.
+// Metadata returns the last retained entry or the snapshot boundary.
 func (l *raftLogBuffer) Metadata() raft.LogMetadata {
-	if !l.live() || l.count == 0 {
+	if !l.live() {
 		return raft.LogMetadata{}
+	}
+	if l.count == 0 {
+		return l.boundary
 	}
 	entry := l.slots[l.count-1].entry
 	return raft.LogMetadata{
@@ -93,7 +97,15 @@ func (l *raftLogBuffer) Metadata() raft.LogMetadata {
 	}
 }
 
-// TermAt returns confirmed terms, including the empty-log boundary.
+// SnapshotBoundary returns the retained snapshot index and term.
+func (l *raftLogBuffer) SnapshotBoundary() raft.LogMetadata {
+	if !l.live() {
+		return raft.LogMetadata{}
+	}
+	return l.boundary
+}
+
+// TermAt includes the snapshot boundary and virtual zero sentinel.
 func (l *raftLogBuffer) TermAt(index raft.LogIndex) (raft.Term, bool) {
 	if !l.live() {
 		return 0, false
@@ -101,17 +113,23 @@ func (l *raftLogBuffer) TermAt(index raft.LogIndex) (raft.Term, bool) {
 	if index == 0 {
 		return 0, true
 	}
+	if index == l.boundary.LastIndex {
+		return l.boundary.LastTerm, true
+	}
 	entry, found := l.EntryAt(index)
 	return entry.Term, found
 }
 
-// EntryAt returns a read-only borrowed entry.
-// Zero and indexes beyond the confirmed end are not entries.
+// EntryAt returns a borrowed retained entry. A snapshot boundary is not an entry.
 func (l *raftLogBuffer) EntryAt(index raft.LogIndex) (raft.Entry, bool) {
-	if !l.live() || index == 0 || uint64(index) > uint64(l.count) {
+	if !l.live() || index <= l.boundary.LastIndex {
 		return raft.Entry{}, false
 	}
-	entry := l.slots[int(index)-1].entry
+	distance := index - l.boundary.LastIndex
+	if uint64(distance) > uint64(l.count) {
+		return raft.Entry{}, false
+	}
+	entry := l.slots[int(distance)-1].entry
 	entry.Command = entry.Command[:len(entry.Command):len(entry.Command)]
 	return entry, true
 }
@@ -131,6 +149,9 @@ func (l *raftLogBuffer) prepare(
 	if l.pending != nil {
 		return nil, errRaftLogBusy
 	}
+	if committed < l.boundary.LastIndex {
+		return nil, errDriverInvariant
+	}
 
 	result, err := raft.ValidateLogMutation(
 		l, l.Metadata(), committed, currentTerm, mutation,
@@ -138,12 +159,17 @@ func (l *raftLogBuffer) prepare(
 	if err != nil {
 		return nil, err
 	}
-	if uint64(result.LastIndex) > uint64(len(l.slots)) {
+	if result.LastIndex <= l.boundary.LastIndex {
+		return nil, errDriverInvariant
+	}
+	retainedCount := result.LastIndex - l.boundary.LastIndex
+	if uint64(retainedCount) > uint64(len(l.slots)) {
 		return nil, errRaftLogLimit
 	}
 
-	// Validation and capacity checking make this conversion safe.
-	from := int(mutation.From) - 1
+	// Subtract the boundary before converting to int. Absolute indexes may
+	// exceed the platform's int range even when the retained suffix is small.
+	from := int(mutation.From - l.boundary.LastIndex - 1)
 	retainedBytes := l.commandBytes
 	for i := from; i < l.count; i++ {
 		size := uint64(len(l.slots[i].entry.Command))
@@ -260,6 +286,7 @@ func (l *raftLogBuffer) Close() {
 	l.slots = nil
 	l.slotsLease = nil
 	l.count = 0
+	l.boundary = raft.LogMetadata{}
 	l.commandBytes = 0
 	l.budget = nil
 	l.closed = true

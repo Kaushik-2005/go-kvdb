@@ -48,6 +48,7 @@ func (p *ownedRaftProposal) Close() {
 func (input raftDriverInput) releaseOwnership() {
 	input.owned.Close()
 	input.proposalOwned.Close()
+	input.snapshotData.Close()
 }
 
 // AppendLocal admits a copied opaque command through the bounded owner queue.
@@ -91,9 +92,11 @@ func captureRaftLocalAppend(input raftDriverInput, batch raft.PersistenceBatch, 
 }
 
 func (d *raftDriver) deliverRaftLocalAppend(input raftDriverInput, effects []raft.Effect) error {
-	if input.localAppend.Term == 0 || input.localAppend.Index == 0 || len(effects) != 2 ||
-		effects[0].Kind != raft.EffectSendAppendEntries || effects[1].Kind != raft.EffectSendAppendEntries ||
-		effects[0].AppendEntries.To == effects[1].AppendEntries.To {
+	if input.localAppend.Term == 0 || input.localAppend.Index == 0 || len(effects) != 2 {
+		return d.failRaftInput(input, errDriverInvariant)
+	}
+	first, second := replicationEffectPeer(effects[0]), replicationEffectPeer(effects[1])
+	if first == 0 || second == 0 || first == second {
 		return d.failRaftInput(input, errDriverInvariant)
 	}
 	for _, effect := range effects {
@@ -123,4 +126,15 @@ func (d *raftDriver) deliverRaftLocalAppend(input raftDriverInput, effects []raf
 		reply = raftDriverReply{err: err}
 	}
 	return completeRaftInbound(input.inbound, reply)
+}
+
+func replicationEffectPeer(effect raft.Effect) raft.NodeID {
+	switch effect.Kind {
+	case raft.EffectSendAppendEntries:
+		return effect.AppendEntries.To
+	case raft.EffectSnapshotRequired:
+		return effect.SnapshotRequired.To
+	default:
+		return 0
+	}
 }

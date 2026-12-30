@@ -97,6 +97,7 @@ func (l *RaftLog) preflightRaftRotation(
 		return names, nil
 	}
 	state := RaftWriterState{
+		Generation:       l.generation,
 		Segments:         l.segments,
 		DirectoryEntries: entries,
 	}
@@ -161,17 +162,14 @@ func (l *RaftLog) rotateEncodedRaft(
 		return fail(errors.Join(ErrWriterInvariant, err))
 	}
 
-	var finalBuffer [RaftSegmentNameSize]byte
-	if _, err := FormatRaftSegmentName(finalBuffer[:], nextNumber); err != nil {
+	finalName, err := raftScopedName(l.generation, nextNumber, false)
+	if err != nil {
 		return fail(errors.Join(ErrWriterInvariant, err))
 	}
-	finalName := string(finalBuffer[:])
-
-	var temporaryBuffer [RaftTemporaryNameSize]byte
-	if _, err := FormatRaftTemporaryName(temporaryBuffer[:], nextNumber); err != nil {
+	temporaryName, err := raftScopedName(l.generation, nextNumber, true)
+	if err != nil {
 		return fail(errors.Join(ErrWriterInvariant, err))
 	}
-	temporaryName := string(temporaryBuffer[:])
 
 	// Prepare metadata backing before the first filesystem mutation.
 	// Publication success must not require growing this slice.

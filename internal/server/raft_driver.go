@@ -32,6 +32,10 @@ type raftDriverOptions struct {
 	// Applier is borrowed and owner-only. Nil disables committed application.
 	Applier raftEntryApplier
 
+	// RecoveredApplied is the independently validated/restored snapshot cut.
+	// A nonzero cut requires an applier. The complete log remains available.
+	RecoveredApplied raft.LogMetadata
+
 	TickInterval     time.Duration
 	RPCTimeout       time.Duration
 	ElectionMinTicks uint64
@@ -42,6 +46,11 @@ type raftDriverOptions struct {
 	// perform I/O, or reenter the driver. Its captured state must not be
 	// concurrently modified by another owner.
 	NextElectionTimeout func() uint64
+
+	// Snapshotter is borrowed and invoked exclusively by the owner.
+	// Nil disables running-node snapshot capture.
+	Snapshotter      raftSnapshotCapturer
+	EnableCompaction bool
 }
 
 // defaultRaftDriverOptions returns explicit development policies.
@@ -67,6 +76,10 @@ func prepareRaftDriverOptions(
 	opts raftDriverOptions,
 ) (raftDriverOptions, error) {
 	if opts.Applier != nil && nilRaftDriverDependency(opts.Applier) {
+		return raftDriverOptions{}, errInvalidDriverOptions
+	}
+	if (opts.RecoveredApplied.LastIndex == 0) != (opts.RecoveredApplied.LastTerm == 0) ||
+		(opts.RecoveredApplied.LastIndex != 0 && opts.Applier == nil) {
 		return raftDriverOptions{}, errInvalidDriverOptions
 	}
 	if opts.TickInterval <= 0 || opts.RPCTimeout <= 0 {
@@ -104,6 +117,15 @@ func prepareRaftDriverOptions(
 			"%w: zero local identity or incarnation",
 			errInvalidDriverOptions,
 		)
+	}
+	if opts.Snapshotter != nil &&
+		(nilRaftDriverDependency(opts.Snapshotter) || opts.Applier == nil) {
+		return raftDriverOptions{}, errInvalidDriverOptions
+	}
+	if opts.EnableCompaction {
+		if manager, ok := opts.Snapshotter.(raftSnapshotManager); !ok || nilRaftDriverDependency(manager) || opts.Budget == nil {
+			return raftDriverOptions{}, errInvalidDriverOptions
+		}
 	}
 
 	// Config contains a fixed array, so this sorts the local copy.
@@ -192,6 +214,11 @@ func prepareRaftDriver(
 			"%w: nil dependency", errInvalidDriverOptions,
 		)
 	}
+	if prepared.EnableCompaction {
+		if client, ok := peers.(raftSnapshotPeerClient); !ok || nilRaftDriverDependency(client) {
+			return raftDriverPreparation{}, errInvalidDriverOptions
+		}
+	}
 
 	confirmed, err := store.Current()
 	if err != nil {
@@ -199,7 +226,11 @@ func prepareRaftDriver(
 			"read confirmed Raft hard state: %w", err,
 		)
 	}
-	node, err := raft.NewNode(prepared.Core, confirmed, log)
+	construct := raft.NewNodeWithSnapshot
+	if prepared.EnableCompaction {
+		construct = raft.NewNodeWithCheckpoint
+	}
+	node, err := construct(prepared.Core, confirmed, log, prepared.RecoveredApplied)
 	if err != nil {
 		return raftDriverPreparation{}, errors.Join(
 			errInvalidDriverOptions, err,
@@ -214,7 +245,11 @@ func prepareRaftDriver(
 	if snapshot.Role != raft.RoleFollower ||
 		snapshot.Lifecycle != raft.LifecycleReady ||
 		snapshot.WorkingHardState != confirmed ||
-		snapshot.DurableHardState != confirmed {
+		snapshot.DurableHardState != confirmed ||
+		snapshot.CommitIndex != prepared.RecoveredApplied.LastIndex ||
+		snapshot.LastApplied != prepared.RecoveredApplied.LastIndex ||
+		(!prepared.EnableCompaction && snapshot.LogBoundary != (raft.LogMetadata{})) ||
+		snapshot.ApplyingIndex != 0 {
 		return raftDriverPreparation{}, errDriverInvariant
 	}
 
@@ -290,6 +325,7 @@ type raftDriver struct {
 
 	// Protected by mu.
 	persistPending bool
+	capturePending bool
 
 	// Constructed once. Producers use mu for admission.
 	inputs chan raftDriverInput
@@ -299,8 +335,11 @@ type raftDriver struct {
 	resultSlots    chan struct{}
 	resultWait     sync.WaitGroup
 
-	peerJobs [2]chan raftDriverPeerJob
-	peerWork sync.WaitGroup
+	peerJobs        [2]chan raftDriverPeerJob
+	peerWork        sync.WaitGroup
+	snapshotReplies chan snapshotChunkResult
+	transfers       [2]*raftSnapshotTransfer
+	lastTransfer    uint64
 
 	// Accessed exclusively by the owner after Start.
 	tickTimer  raftDriverTimer
@@ -354,6 +393,7 @@ func newRaftDriver(
 			chan raftDriverInput,
 			int(preparation.options.MaxQueuedEvents),
 		),
+		snapshotReplies: make(chan snapshotChunkResult, 2),
 	}, nil
 }
 
@@ -423,6 +463,12 @@ func (d *raftDriver) ownerMain(owner func() error) {
 	// Cancellation runs outside lifecycle bookkeeping.
 	cancel()
 	d.peerWork.Wait()
+	err = d.closeSnapshotTransfers()
+	if err != nil {
+		d.mu.Lock()
+		d.closeErr = errors.Join(d.closeErr, err)
+		d.mu.Unlock()
+	}
 	// Admission stopped under mu before this wait. Admitted Submit callers
 	// registered under that same lifecycle boundary and must release results.
 	d.resultWait.Wait()
@@ -441,8 +487,11 @@ func (d *raftDriver) publishCoreSnapshot() error {
 	}
 	d.mu.Lock()
 	d.snapshot = snapshot
-	d.persistPending = snapshot.Lifecycle == raft.LifecyclePersistencePending
+	d.persistPending = snapshot.Lifecycle == raft.LifecyclePersistencePending || snapshot.SnapshotPending
 	d.mu.Unlock()
+	if err := d.reconcileSnapshotTransfers(snapshot); err != nil {
+		return err
+	}
 	return d.reconcileRaftResults(snapshot)
 }
 

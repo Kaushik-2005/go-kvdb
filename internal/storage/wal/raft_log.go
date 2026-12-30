@@ -25,6 +25,10 @@ type RaftLog struct {
 	databaseID       [16]byte
 	nodeID           uint64
 	durableTerm      uint64
+	generation       uint64
+	baseIndex        uint64
+	baseTerm         uint64
+	firstSequence    uint64
 	lastSequence     uint64
 	journalBytes     uint64
 	directoryEntries uint64
@@ -203,6 +207,10 @@ func openPreparedRaftWriter(
 		databaseID:       state.DatabaseID,
 		nodeID:           state.NodeID,
 		durableTerm:      state.HardStateTerm,
+		generation:       state.Generation,
+		baseIndex:        state.BaseIndex,
+		baseTerm:         state.BaseTerm,
+		firstSequence:    scopedFirstSequence(state.FirstSequence),
 		lastSequence:     state.LastSequence,
 		journalBytes:     totalBytes,
 		directoryEntries: state.DirectoryEntries,
@@ -230,10 +238,15 @@ func validateRaftWriterState(state RaftWriterState, opts RaftWriterOptions) (Raf
 	if uint64(len(state.Terms)) > opts.MaxLogicalEntries {
 		return RaftSegmentInfo{}, 0, ErrLogicalLogLimitExceeded
 	}
-	if (len(state.Terms) == 0) != (state.LastSequence == 0) || uint64(len(state.Terms)) > state.LastSequence {
+	if (state.Generation == 0 && ((len(state.Terms) == 0) != (state.LastSequence == 0) || state.BaseIndex != 0 || state.BaseTerm != 0 || state.FirstSequence > 1)) ||
+		(state.Generation != 0 && (state.BaseIndex == 0 || state.BaseTerm == 0 || state.BaseTerm > state.HardStateTerm || state.FirstSequence == 0 || state.LastSequence < state.FirstSequence-1)) ||
+		uint64(len(state.Terms)) > state.LastSequence || uint64(len(state.Terms)) > ^uint64(0)-state.BaseIndex {
 		return invalid()
 	}
-	var previousTerm uint64
+	if state.Generation != 0 && uint64(len(state.Terms)) > state.LastSequence-(state.FirstSequence-1) {
+		return invalid()
+	}
+	previousTerm := state.BaseTerm
 	for _, term := range state.Terms {
 		if term == 0 || term < previousTerm || term > state.HardStateTerm {
 			return invalid()
@@ -242,11 +255,12 @@ func validateRaftWriterState(state RaftWriterState, opts RaftWriterOptions) (Raf
 	}
 
 	seen := make(map[filesystem.FileIdentity]bool, len(state.Segments))
-	next := uint64(1)
-	var last, totalBytes uint64
+	next := scopedFirstSequence(state.FirstSequence)
+	last := next - 1
+	var totalBytes uint64
 	exhausted := false
 	for position, segment := range state.Segments {
-		number, err := ParseRaftSegmentName(segment.Name)
+		number, err := parseRaftScopedName(segment.Name, state.Generation, false)
 		if err != nil {
 			return RaftSegmentInfo{}, 0, errors.Join(ErrInvalidRaftWriterState, err)
 		}
@@ -329,14 +343,18 @@ func validateRaftWriterNamespace(access raftWriterAccess, state RaftWriterState,
 		if name == "LOCK" {
 			lockPresent = true
 		}
-		if strings.HasPrefix(name, raftTemporaryPrefix) {
-			return ErrInvalidRaftWriterState
-		}
-		if !strings.HasPrefix(name, raftSegmentPrefix) {
+		if !strings.HasPrefix(name, raftSegmentPrefix) && !strings.HasPrefix(name, raftTemporaryPrefix) {
 			continue
 		}
-		if _, err := ParseRaftSegmentName(name); err != nil {
+		generation, temporary, err := raftArtifactScope(name)
+		if err != nil {
 			return errors.Join(ErrInvalidRaftWriterState, err)
+		}
+		if generation != state.Generation {
+			continue
+		}
+		if temporary {
+			return ErrInvalidRaftWriterState
 		}
 		segment, exists := expected[name]
 		if !exists {

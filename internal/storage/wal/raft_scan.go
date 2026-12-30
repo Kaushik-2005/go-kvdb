@@ -26,6 +26,10 @@ var (
 // RaftScanOptions supplies independently validated identities and durable term,
 // explicit local limits, and borrowed accounting. Zero limits are invalid.
 type RaftScanOptions struct {
+	Generation        uint64
+	BaseIndex         uint64
+	BaseTerm          uint64
+	FirstSequence     uint64
 	DatabaseID        [16]byte
 	NodeID            uint64
 	HardStateTerm     uint64
@@ -112,7 +116,7 @@ func (r *RaftScanResult) LastSequence() uint64 {
 	return r.lastSequence
 }
 
-// LastLogIndex returns the final reconstructed logical log length.
+// LastLogIndex returns the final absolute index, including any snapshot base.
 func (r *RaftScanResult) LastLogIndex() uint64 {
 	if r == nil {
 		return 0
@@ -120,7 +124,8 @@ func (r *RaftScanResult) LastLogIndex() uint64 {
 	return r.lastLogIndex
 }
 
-// LastLogTerm returns the final logical entry's term, or zero for an empty log.
+// LastLogTerm returns the final logical term, including a snapshot boundary.
+// It returns zero only when neither a boundary nor an entry exists.
 func (r *RaftScanResult) LastLogTerm() uint64 {
 	if r == nil {
 		return 0
@@ -175,6 +180,11 @@ func scanReplicated(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if (opts.BaseIndex == 0) != (opts.BaseTerm == 0) || opts.BaseTerm > opts.HardStateTerm ||
+		(opts.Generation == 0 && (opts.BaseIndex != 0 || opts.FirstSequence > 1)) ||
+		(opts.Generation != 0 && (opts.BaseIndex == 0 || opts.FirstSequence == 0)) {
+		return nil, ErrInvalidScanOptions
+	}
 	if uint64(len(names)) > opts.MaxSegments {
 		return nil, ErrSegmentLimitExceeded
 	}
@@ -185,13 +195,13 @@ func scanReplicated(
 	// Bound the caller's list before copying or allocating segment metadata.
 	ordered := append([]string(nil), names...)
 	for _, name := range ordered {
-		if _, err := ParseRaftSegmentName(name); err != nil {
+		if _, err := parseRaftScopedName(name, opts.Generation, false); err != nil {
 			return nil, errors.Join(ErrInvalidSegmentChain, err)
 		}
 	}
 	sort.Strings(ordered)
 	for position, name := range ordered {
-		number, _ := ParseRaftSegmentName(name)
+		number, _ := parseRaftScopedName(name, opts.Generation, false)
 		if number != uint64(position)+1 {
 			return nil, ErrInvalidSegmentChain
 		}
@@ -211,7 +221,10 @@ func scanReplicated(
 	defer termLease.Release()
 	scratch := make([]byte, MaxRaftMutationSize)
 	state := raftReplayState{
-		next:          1,
+		next:          scopedFirstSequence(opts.FirstSequence),
+		last:          scopedFirstSequence(opts.FirstSequence) - 1,
+		baseIndex:     opts.BaseIndex,
+		baseTerm:      opts.BaseTerm,
 		hardStateTerm: opts.HardStateTerm,
 		terms:         make([]uint64, 0, int(opts.MaxLogicalEntries)),
 	}
@@ -248,7 +261,7 @@ func scanReplicated(
 			if header.SegmentNumber != uint64(position)+1 {
 				return ErrInvalidSegmentChain
 			}
-			if position == 0 && header.FirstJournalSequence != 1 {
+			if position == 0 && header.FirstJournalSequence != scopedFirstSequence(opts.FirstSequence) {
 				return ErrJournalSequenceDiscontinuity
 			}
 			headers[position] = header
@@ -320,14 +333,14 @@ func scanReplicated(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var lastTerm uint64
+	lastTerm := opts.BaseTerm
 	if len(state.terms) != 0 {
 		lastTerm = state.terms[len(state.terms)-1]
 	}
 	return &RaftScanResult{
 		segments:     segments,
 		lastSequence: state.last,
-		lastLogIndex: uint64(len(state.terms)),
+		lastLogIndex: opts.BaseIndex + uint64(len(state.terms)),
 		lastLogTerm:  lastTerm,
 		tail:         tail,
 	}, nil
@@ -360,6 +373,8 @@ func readRaftScanHeader(
 // raftReplayState owns only terms, not payloads. It validates every historical
 // logical state, including those subsequently removed by replacement.
 type raftReplayState struct {
+	baseIndex     uint64
+	baseTerm      uint64
 	terms         []uint64
 	hardStateTerm uint64
 	next          uint64
@@ -388,21 +403,22 @@ func (s *raftReplayState) checkHistory(h RaftMutationHeader) error {
 		return ErrJournalTermExceedsHardState
 	}
 	prefix := h.ReplacementIndex - 1
-	if prefix > uint64(len(s.terms)) {
+	if prefix < s.baseIndex || prefix-s.baseIndex > uint64(len(s.terms)) {
 		return ErrInvalidJournalHistory
 	}
-	var prefixTerm uint64
-	if prefix != 0 {
-		prefixTerm = s.terms[int(prefix)-1]
+	prefixTerm := s.baseTerm
+	if prefix != s.baseIndex {
+		prefixTerm = s.terms[int(prefix-s.baseIndex)-1]
 	}
 	if prefixTerm != h.RetainedPrefixTerm {
 		return ErrInvalidJournalHistory
 	}
-	if h.ReplacementIndex <= uint64(len(s.terms)) &&
-		s.terms[int(h.ReplacementIndex)-1] == h.EntryTerm {
+	index := h.ReplacementIndex - s.baseIndex
+	if index <= uint64(len(s.terms)) &&
+		s.terms[int(index)-1] == h.EntryTerm {
 		return ErrInvalidJournalHistory
 	}
-	if h.ReplacementIndex > uint64(cap(s.terms)) {
+	if index > uint64(cap(s.terms)) {
 		return ErrLogicalLogLimitExceeded
 	}
 	return nil
@@ -410,7 +426,7 @@ func (s *raftReplayState) checkHistory(h RaftMutationHeader) error {
 
 // accept requires successful checkHistory and visitor completion.
 func (s *raftReplayState) accept(h RaftMutationHeader) {
-	s.terms = append(s.terms[:int(h.ReplacementIndex-1)], h.EntryTerm)
+	s.terms = append(s.terms[:int(h.ReplacementIndex-s.baseIndex-1)], h.EntryTerm)
 	s.last = h.JournalSequence
 	if h.JournalSequence == ^uint64(0) {
 		s.exhausted = true

@@ -70,7 +70,7 @@ func (l *RaftLog) planRaftReplacement(
 	l.durableTerm = durableTerm
 
 	// This shared validator is read-only and does not perform scanner replay.
-	history := raftReplayState{terms: l.terms, hardStateTerm: durableTerm, next: header.JournalSequence}
+	history := raftReplayState{terms: l.terms, baseIndex: l.baseIndex, baseTerm: l.baseTerm, hardStateTerm: durableTerm, next: header.JournalSequence}
 	if err := history.checkHistory(header); err != nil {
 		return raftAppendPlan{}, l.raftAppendFailure(AppendNotStarted, LogUsable, err)
 	}
@@ -126,7 +126,9 @@ func (l *RaftLog) validRaftAppendBookkeeping() bool {
 		l.buffers.recordLease == nil || l.buffers.termLease == nil ||
 		l.buffers.recordLease.Size() != MaxRaftMutationSize || l.buffers.termLease.Size() != l.options.MaxLogicalEntries*8 ||
 		cap(l.terms) != int(l.options.MaxLogicalEntries) ||
-		(len(l.terms) == 0) != (l.lastSequence == 0) || uint64(len(l.terms)) > l.lastSequence {
+		(l.generation == 0 && (len(l.terms) == 0) != (l.lastSequence == 0)) ||
+		(l.generation != 0 && (l.firstSequence == 0 || l.lastSequence < l.firstSequence-1 || l.baseIndex == 0 || l.baseTerm == 0)) ||
+		uint64(len(l.terms)) > l.lastSequence || uint64(len(l.terms)) > ^uint64(0)-l.baseIndex {
 		return false
 	}
 	if len(l.terms) != 0 && (l.terms[len(l.terms)-1] == 0 || l.terms[len(l.terms)-1] > l.durableTerm) {

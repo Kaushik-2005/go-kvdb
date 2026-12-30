@@ -39,7 +39,8 @@ func nativeReplicatedRecoveryMutations(
 //
 // All other database components and the caller's private reconstruction must
 // already have passed validation. Successful storage construction alone does
-// not authorize node activation or KV application.
+// not authorize node activation or KV application. A selected snapshot must
+// first have been consumed through ReadSnapshot. The full journal is retained.
 //
 // Initial argument errors and cancellation leave recovery validated. Once a
 // valid finishing attempt begins, failure is terminal. After the final
@@ -47,6 +48,9 @@ func nativeReplicatedRecoveryMutations(
 func (r *ReplicatedRecovery) Finish(
 	ctx context.Context,
 ) (*ReplicatedStorage, error) {
+	if r != nil && r.checkpointRecovery != nil {
+		return r.checkpointRecovery.finish(ctx)
+	}
 	if r == nil || r.phase != replicatedRecoveryValidated {
 		return nil, ErrInvalidRecoveryState
 	}
@@ -67,6 +71,15 @@ func (r *ReplicatedRecovery) finishReplicated(
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if r.snapshotRecovery != nil {
+		_, found, err := r.snapshotRecovery.Selected()
+		if err != nil {
+			return nil, err
+		}
+		if found && !r.snapshotRead {
+			return nil, ErrInvalidRecoveryState
+		}
 	}
 
 	r.phase = replicatedRecoveryFinishing
@@ -90,6 +103,9 @@ func (r *ReplicatedRecovery) finishReplicated(
 		uint64(len(r.terms)) != r.scan.LastLogIndex() {
 		return nil, ErrStorageInvariant
 	}
+	if (r.options.Snapshots == nil) != (r.snapshotRecovery == nil) {
+		return nil, ErrStorageInvariant
+	}
 
 	preparation, err := wal.PrepareReplicatedWriter(r.options.Writer)
 	if err != nil {
@@ -98,6 +114,9 @@ func (r *ReplicatedRecovery) finishReplicated(
 	defer preparation.Close()
 
 	if err := r.reinspectReplicated(ctx); err != nil {
+		return nil, err
+	}
+	if err := r.revalidateRecoveredSnapshots(ctx); err != nil {
 		return nil, err
 	}
 	cleanup, err := classifyReplicatedJournalTemporary(
@@ -150,6 +169,10 @@ func (r *ReplicatedRecovery) finishReplicated(
 	if err != nil {
 		return nil, err
 	}
+	postSnapshots, err := r.expectedAfterSnapshots(postHard)
+	if err != nil {
+		return nil, err
+	}
 	handoff := wal.RaftWriterState{
 		DatabaseID:    r.options.DatabaseID,
 		NodeID:        r.options.NodeID,
@@ -158,7 +181,9 @@ func (r *ReplicatedRecovery) finishReplicated(
 		LastSequence:  r.scan.LastSequence(),
 		Terms:         r.terms,
 	}
-	destination := &ReplicatedStorage{}
+	destination := &ReplicatedStorage{
+		options: copyReplicatedOptions(r.options),
+	}
 
 	// Last cancellation boundary. Hard-state Finish must run first because
 	// its private plan includes the original complete directory namespace.
@@ -182,14 +207,28 @@ func (r *ReplicatedRecovery) finishReplicated(
 		return nil, ErrStorageInvariant
 	}
 
-	current, err := inspectReplicatedNamespace(
-		durableCtx, r.directory, r.options.Writer,
+	current, err := inspectReplicatedNamespaceWithSnapshots(
+		durableCtx, r.directory, r.options.Writer, r.options.Snapshots,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if err := compareReplicatedInventories(postHard, current); err != nil {
 		return nil, err
+	}
+	if r.snapshotRecovery != nil {
+		if err := r.snapshotRecovery.Finish(durableCtx); err != nil {
+			return nil, err
+		}
+		current, err = inspectReplicatedNamespaceWithSnapshots(
+			durableCtx, r.directory, r.options.Writer, r.options.Snapshots,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := compareReplicatedInventories(postSnapshots, current); err != nil {
+			return nil, err
+		}
 	}
 
 	// Establish published-file and namespace durability before removing names.
@@ -264,13 +303,13 @@ func (r *ReplicatedRecovery) finishReplicated(
 		return nil, err
 	}
 
-	final, err := inspectReplicatedNamespace(
-		durableCtx, r.directory, r.options.Writer,
+	final, err := inspectReplicatedNamespaceWithSnapshots(
+		durableCtx, r.directory, r.options.Writer, r.options.Snapshots,
 	)
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyReplicatedFinishedInventory(final, postHard, segments); err != nil {
+	if err := verifyReplicatedFinishedInventory(final, postSnapshots, segments); err != nil {
 		return nil, err
 	}
 
@@ -294,6 +333,11 @@ func (r *ReplicatedRecovery) finishReplicated(
 	hard, journal = nil, nil
 
 	r.releaseReplicatedTerms()
+	if r.snapshotRecovery != nil {
+		r.snapshotRecovery.Close()
+		r.snapshotRecovery = nil
+	}
+	r.snapshotRead = false
 	r.directory = nil
 	r.hardRecovery = nil
 	r.inventory = nil
@@ -306,7 +350,7 @@ func (r *ReplicatedRecovery) finishReplicated(
 }
 
 // expectedAfterHardState permits exactly the hard-state component's authorized
-// cleanup. Journal observations remain unchanged.
+// cleanup. Journal and snapshot observations remain unchanged.
 func (r *ReplicatedRecovery) expectedAfterHardState() (*replicatedInventory, error) {
 	selectedName := fmt.Sprintf("hardstate-%020d.meta", r.hardState.Generation)
 	var selected artifactFile
@@ -339,10 +383,11 @@ func verifyReplicatedFinishedInventory(
 	current, postHard *replicatedInventory,
 	segments []wal.RaftSegmentInfo,
 ) error {
-	if current == nil || postHard == nil ||
-		len(current.names) != len(segments)+2 ||
+	if current == nil || postHard == nil || len(postHard.hardStates) != 1 ||
+		len(current.names) != len(segments)+2+len(postHard.snapshots) ||
 		len(current.hardStates) != 1 || len(current.hardTemps) != 0 ||
-		current.temporary != nil || len(current.segments) != len(segments) {
+		current.temporary != nil || len(current.segments) != len(segments) ||
+		len(current.snapshotTemps) != 0 || len(current.snapshots) != len(postHard.snapshots) {
 		return ErrRecoveryTargetChanged
 	}
 
@@ -352,6 +397,13 @@ func verifyReplicatedFinishedInventory(
 		actualHard.info.Size != expectedHard.info.Size ||
 		!actualHard.info.Identity.Same(expectedHard.info.Identity) {
 		return ErrRecoveryTargetChanged
+	}
+	for index, expected := range postHard.snapshots {
+		actual := current.snapshots[index]
+		if actual.name != expected.name || actual.info.Size != expected.info.Size ||
+			!actual.info.Identity.Same(expected.info.Identity) {
+			return ErrRecoveryTargetChanged
+		}
 	}
 	for index, segment := range segments {
 		actual := current.segments[index]

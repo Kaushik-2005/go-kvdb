@@ -51,6 +51,11 @@ const (
 	EventApplicationFailed
 	// EventProposeCommand requests a local leader append of opaque command bytes.
 	EventProposeCommand
+	EventCompactLog
+	EventInstallSnapshot
+	EventInstallSnapshotResponse
+	EventSnapshotStageSucceeded
+	EventSnapshotStageFailed
 )
 
 // Event is a tagged logical input.
@@ -78,6 +83,10 @@ type Event struct {
 	Proposal *CommandProposal
 
 	NextElectionTimeoutTicks uint64
+	InstallSnapshot          InstallSnapshot
+	SnapshotResponse         InstallSnapshotResponse
+	SnapshotCompletion       SnapshotCompletion
+	SnapshotError            error
 }
 
 // EffectKind identifies the active fields in an Effect.
@@ -96,7 +105,21 @@ const (
 	EffectSendAppendEntriesResponse
 	// EffectApply requests synchronous application of one committed entry.
 	EffectApply
+	// EffectSnapshotRequired asks the driver to transfer a durable snapshot.
+	// It contains no file handles, buffers or wire representation.
+	EffectSnapshotRequired
+	EffectStageSnapshot
+	EffectSendSnapshotResponse
 )
+
+// SnapshotRequirement identifies one peer that cannot be served from the
+// retained suffix. The driver must preserve this leadership-term association.
+type SnapshotRequirement struct {
+	From     NodeID
+	To       NodeID
+	Term     Term
+	Boundary LogMetadata
+}
 
 // Effect is copied output with exactly one active payload.
 //
@@ -114,6 +137,10 @@ type Effect struct {
 	// Application owns its descriptor and borrows confirmed command bytes.
 	// Consume synchronously before delivering its completion.
 	Application *Entry
+
+	SnapshotRequired SnapshotRequirement
+	SnapshotStage    SnapshotStage
+	SnapshotResponse InstallSnapshotResponse
 }
 
 func validPersistenceID(id PersistenceID) bool {
@@ -126,6 +153,25 @@ func validPersistenceID(id PersistenceID) bool {
 // inactive fields to inspect. The caller's Event is unchanged.
 func validateEventShape(event Event) error {
 	switch event.Kind {
+	case EventCompactLog:
+		if event.NextElectionTimeoutTicks != 0 {
+			return ErrInvalidEvent
+		}
+	case EventInstallSnapshot:
+		event.InstallSnapshot = InstallSnapshot{}
+	case EventInstallSnapshotResponse:
+		event.SnapshotResponse = InstallSnapshotResponse{}
+	case EventSnapshotStageSucceeded:
+		if event.NextElectionTimeoutTicks != 0 {
+			return ErrInvalidEvent
+		}
+		event.SnapshotCompletion = SnapshotCompletion{}
+	case EventSnapshotStageFailed:
+		if event.SnapshotError == nil || event.NextElectionTimeoutTicks != 0 {
+			return ErrInvalidEvent
+		}
+		event.SnapshotCompletion = SnapshotCompletion{}
+		event.SnapshotError = nil
 	case EventTick:
 	case EventRequestVote:
 		event.RequestVote = RequestVote{}
@@ -176,7 +222,8 @@ func validateEventShape(event Event) error {
 		event.PersistenceError != nil ||
 		event.ApplicationIndex != 0 ||
 		event.ApplicationError != nil ||
-		event.Proposal != nil {
+		event.Proposal != nil || event.InstallSnapshot != (InstallSnapshot{}) ||
+		event.SnapshotResponse != (InstallSnapshotResponse{}) || event.SnapshotCompletion != (SnapshotCompletion{}) || event.SnapshotError != nil {
 		return ErrInvalidEvent
 	}
 	return nil
@@ -191,6 +238,23 @@ func validateEffects(effects []Effect) error {
 
 	for _, effect := range effects {
 		switch effect.Kind {
+		case EffectStageSnapshot:
+			stage := effect.SnapshotStage
+			if len(effects) != 1 || stage.Boundary.LastIndex == 0 || stage.Boundary.LastTerm == 0 || !validLogMetadata(stage.ExpectedLog) || stage.ExpectedLog.LastIndex < stage.Boundary.LastIndex {
+				return ErrInvariantViolation
+			}
+			if stage.Compact && (stage.Request != (InstallSnapshot{}) || !stage.RetainSuffix) {
+				return ErrInvariantViolation
+			}
+			if !stage.Compact && (stage.Request.TransferID == 0 || stage.Request.Boundary != stage.Boundary) {
+				return ErrInvariantViolation
+			}
+			effect.SnapshotStage = SnapshotStage{}
+		case EffectSendSnapshotResponse:
+			if effect.SnapshotResponse.Term == 0 || effect.SnapshotResponse.TransferID == 0 || effect.SnapshotResponse.Status > 3 {
+				return ErrInvariantViolation
+			}
+			effect.SnapshotResponse = InstallSnapshotResponse{}
 		case EffectPersist:
 			if len(effects) != 1 || !validPersistenceID(effect.Persistence.ID) {
 				return ErrInvariantViolation
@@ -232,6 +296,15 @@ func validateEffects(effects []Effect) error {
 			}
 			effect.Application = nil
 
+		case EffectSnapshotRequired:
+			request := effect.SnapshotRequired
+			if request.From == 0 || request.To == 0 || request.From == request.To ||
+				request.Term == 0 || request.Boundary.LastIndex == 0 ||
+				request.Boundary.LastTerm == 0 || request.Boundary.LastTerm > request.Term {
+				return ErrInvariantViolation
+			}
+			effect.SnapshotRequired = SnapshotRequirement{}
+
 		default:
 			return ErrInvariantViolation
 		}
@@ -241,7 +314,8 @@ func validateEffects(effects []Effect) error {
 			effect.RequestVoteResponse != (RequestVoteResponse{}) ||
 			effect.AppendEntries != (AppendEntries{}) ||
 			effect.AppendEntriesResponse != (AppendEntriesResponse{}) ||
-			effect.Application != nil {
+			effect.Application != nil ||
+			effect.SnapshotRequired != (SnapshotRequirement{}) || effect.SnapshotStage != (SnapshotStage{}) || effect.SnapshotResponse != (InstallSnapshotResponse{}) {
 			return ErrInvariantViolation
 		}
 	}

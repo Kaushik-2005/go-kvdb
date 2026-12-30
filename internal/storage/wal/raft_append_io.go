@@ -123,7 +123,7 @@ func (l *RaftLog) appendEncodedRaft(encoded *raftEncodedAppend) (RaftAppendResul
 
 	// All sizes, indexes and capacities were checked before writing. There are
 	// no fallible operations between these confirmed updates and return.
-	l.terms = append(l.terms[:int(header.ReplacementIndex-1)], header.EntryTerm)
+	l.terms = append(l.terms[:int(header.ReplacementIndex-l.baseIndex-1)], header.EntryTerm)
 	l.buffers.terms = l.terms
 	l.lastSequence = header.JournalSequence
 	l.activeInfo.ValidatedEnd += int64(plan.size)
@@ -174,7 +174,7 @@ func (l *RaftLog) validRaftAppendPlan(plan raftAppendPlan) bool {
 	if rotation != plan.rotation || additional != plan.additionalBytes || additional > l.options.MaxJournalBytes-plan.baseJournalBytes {
 		return false
 	}
-	history := raftReplayState{terms: l.terms, hardStateTerm: l.durableTerm, next: plan.header.JournalSequence}
+	history := raftReplayState{terms: l.terms, baseIndex: l.baseIndex, baseTerm: l.baseTerm, hardStateTerm: l.durableTerm, next: plan.header.JournalSequence}
 	return history.checkHistory(plan.header) == nil
 }
 

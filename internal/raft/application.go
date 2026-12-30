@@ -26,7 +26,7 @@ func (n *Node) prepareApplication() ([]Effect, error) {
 		return n.fail(ErrInvariantViolation)
 	}
 
-	term, found, err := lookupLogTerm(n.log, n.state.Log, index)
+	term, found, err := n.lookupTerm(index)
 	if err != nil {
 		return n.fail(err)
 	}
@@ -76,9 +76,7 @@ func (n *Node) finishApplication(event Event) ([]Effect, error) {
 	}
 
 	// The provider must remain unchanged throughout synchronous application.
-	if _, found, err := lookupLogTerm(
-		n.log, n.state.Log, n.state.ApplyingIndex,
-	); err != nil {
+	if _, found, err := n.lookupTerm(n.state.ApplyingIndex); err != nil {
 		return n.fail(err)
 	} else if !found {
 		return n.fail(ErrInvariantViolation)

@@ -4,20 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go-kvdb/internal/storage/filesystem"
-	"go-kvdb/internal/storage/wal"
 	"sort"
 	"strings"
+
+	"go-kvdb/internal/storage/filesystem"
+	"go-kvdb/internal/storage/snapshot"
+	"go-kvdb/internal/storage/wal"
 )
 
 // replicatedInventory contains observations, not permission to repair files.
 type replicatedInventory struct {
-	names        []string
-	segments     []segmentArtifact
-	temporary    *segmentArtifact
-	hardStates   []artifactFile
-	hardTemps    []artifactFile
-	journalBytes uint64
+	names         []string
+	segments      []segmentArtifact
+	temporary     *segmentArtifact
+	hardStates    []artifactFile
+	hardTemps     []artifactFile
+	snapshots     []artifactFile
+	snapshotTemps []artifactFile
+	journalBytes  uint64
 }
 
 type replicatedJournalCleanupKind uint8
@@ -42,6 +46,15 @@ func inspectReplicatedNamespace(
 	dir *filesystem.Directory,
 	opts wal.RaftWriterOptions,
 ) (*replicatedInventory, error) {
+	return inspectReplicatedNamespaceWithSnapshots(ctx, dir, opts, nil)
+}
+
+func inspectReplicatedNamespaceWithSnapshots(
+	ctx context.Context,
+	dir *filesystem.Directory,
+	opts wal.RaftWriterOptions,
+	snapshots *ReplicatedSnapshotOptions,
+) (*replicatedInventory, error) {
 	maxInt := uint64(^uint(0) >> 1)
 	if ctx == nil || dir == nil ||
 		opts.MaxDirectoryEntries == 0 ||
@@ -49,6 +62,9 @@ func inspectReplicatedNamespace(
 		opts.MaxSegments == 0 || opts.MaxSegments > maxInt ||
 		opts.MaxTemporaryArtifacts == 0 ||
 		opts.MaxJournalBytes < wal.RaftFileHeaderSize {
+		return nil, ErrInvalidOptions
+	}
+	if snapshots != nil && (snapshots.MaxPublishedSnapshots == 0 || snapshots.MaxPublishedSnapshots > maxInt) {
 		return nil, ErrInvalidOptions
 	}
 	if err := ctx.Err(); err != nil {
@@ -81,7 +97,7 @@ func inspectReplicatedNamespace(
 		}
 
 		var number uint64
-		var journal, temporary, hardState bool
+		var journal, temporary, hardState, snapshotArtifact bool
 
 		switch {
 		case strings.HasPrefix(name, ".raftlog-"):
@@ -95,6 +111,18 @@ func inspectReplicatedNamespace(
 			hardState, temporary = true, true
 		case strings.HasPrefix(name, "hardstate-"):
 			hardState = true
+		case strings.HasPrefix(name, ".snapshot-"):
+			if snapshots == nil {
+				return nil, fmt.Errorf("%w: %q", ErrUnexpectedArtifact, name)
+			}
+			number, err = snapshot.ParseTemporaryName(name)
+			snapshotArtifact, temporary = true, true
+		case strings.HasPrefix(name, "snapshot-"):
+			if snapshots == nil {
+				return nil, fmt.Errorf("%w: %q", ErrUnexpectedArtifact, name)
+			}
+			number, err = snapshot.ParsePublishedName(name)
+			snapshotArtifact = true
 		default:
 			return nil, fmt.Errorf("%w: %q", ErrUnexpectedArtifact, name)
 		}
@@ -117,6 +145,23 @@ func inspectReplicatedNamespace(
 			if temporaryCount > opts.MaxTemporaryArtifacts {
 				return nil, ErrTemporaryArtifactLimitExceeded
 			}
+		}
+		if snapshotArtifact {
+			if uint64(info.Size) > snapshot.MaxSnapshotSize {
+				return nil, snapshot.ErrInvalidEncoding
+			}
+			if temporary {
+				if len(inventory.snapshotTemps) != 0 {
+					return nil, ErrInvalidTemporaryArtifact
+				}
+				inventory.snapshotTemps = append(inventory.snapshotTemps, file)
+			} else {
+				if uint64(len(inventory.snapshots)) >= snapshots.MaxPublishedSnapshots {
+					return nil, snapshot.ErrSnapshotLimitExceeded
+				}
+				inventory.snapshots = append(inventory.snapshots, file)
+			}
+			continue
 		}
 
 		if hardState {

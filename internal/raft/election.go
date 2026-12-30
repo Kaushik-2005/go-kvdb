@@ -41,6 +41,19 @@ func (n *Node) Step(event Event) ([]Effect, error) {
 
 	completion := event.Kind == EventPersistenceSucceeded ||
 		event.Kind == EventPersistenceFailed
+	snapshotCompletion := event.Kind == EventSnapshotStageSucceeded || event.Kind == EventSnapshotStageFailed
+	if n.snapshotStage != nil && !snapshotCompletion {
+		if completion {
+			return n.fail(ErrInvariantViolation)
+		}
+		return nil, ErrPersistencePending
+	}
+	if n.snapshotStage == nil && snapshotCompletion {
+		return n.fail(ErrInvariantViolation)
+	}
+	if snapshotCompletion && (event.SnapshotCompletion.TransferID != n.snapshotStage.Request.TransferID || event.SnapshotCompletion.Boundary != n.snapshotStage.Boundary) {
+		return n.fail(ErrInvariantViolation)
+	}
 
 	switch n.state.Lifecycle {
 	case LifecycleReady:
@@ -78,6 +91,15 @@ func (n *Node) Step(event Event) ([]Effect, error) {
 	if err := validateEventShape(event); err != nil {
 		return nil, err
 	}
+	if !completion && !snapshotCompletion {
+		if n.state.LastApplied < n.boundary.LastIndex ||
+			n.state.CommitIndex < n.boundary.LastIndex {
+			return n.fail(ErrInvariantViolation)
+		}
+		if err := n.verifyConfirmedLog(n.state.Log); err != nil {
+			return n.fail(err)
+		}
+	}
 
 	var (
 		effects []Effect
@@ -85,6 +107,26 @@ func (n *Node) Step(event Event) ([]Effect, error) {
 	)
 
 	switch event.Kind {
+	case EventCompactLog:
+		effects, err = n.prepareCompaction()
+	case EventInstallSnapshot:
+		if err := validateInstallSnapshot(event.InstallSnapshot, n.config); err != nil {
+			return nil, err
+		}
+		effects, err = n.receiveInstallSnapshot(event.InstallSnapshot, event.NextElectionTimeoutTicks)
+	case EventInstallSnapshotResponse:
+		response := event.SnapshotResponse
+		if err := validateSender(response.From, response.To, n.config); err != nil {
+			return nil, err
+		}
+		if response.Term == 0 || response.RequestTerm == 0 || response.TransferID == 0 || response.RequestBoundary.LastIndex == 0 || response.RequestBoundary.LastTerm == 0 || response.RequestBoundary.LastTerm > response.RequestTerm || response.Status > 3 {
+			return nil, ErrInvalidEvent
+		}
+		effects, err = n.receiveSnapshotResponse(response, event.NextElectionTimeoutTicks)
+	case EventSnapshotStageSucceeded:
+		effects, err = n.completeSnapshotStage(event.SnapshotCompletion)
+	case EventSnapshotStageFailed:
+		return n.fail(fmt.Errorf("%w: snapshot stage: %w", ErrPersistenceFailed, event.SnapshotError))
 	case EventTick:
 		effects, err = n.tick(event.NextElectionTimeoutTicks)
 
@@ -149,6 +191,16 @@ func (n *Node) Step(event Event) ([]Effect, error) {
 	}
 	if err := validateEffects(effects); err != nil {
 		return n.fail(err)
+	}
+	for _, effect := range effects {
+		if effect.Kind == EffectStageSnapshot {
+			if n.snapshotStage != nil {
+				return n.fail(ErrInvariantViolation)
+			}
+			stage := effect.SnapshotStage
+			n.snapshotStage = &stage
+			n.state.SnapshotPending = true
+		}
 	}
 	return effects, nil
 }
@@ -352,9 +404,7 @@ func (n *Node) beginPersistenceBatch(
 		return n.fail(ErrInvariantViolation)
 	}
 
-	if _, found, err := lookupLogTerm(
-		n.log, expectedLog, expectedLog.LastIndex,
-	); err != nil {
+	if _, found, err := n.lookupTerm(expectedLog.LastIndex); err != nil {
 		return n.fail(err)
 	} else if !found {
 		return n.fail(ErrInvariantViolation)
@@ -442,15 +492,14 @@ func (n *Node) finishPersistence(event Event) ([]Effect, error) {
 
 	// Inspect the provider before confirming durable state or releasing
 	// dependent effects. Matching completion IDs are checked by Step.
-	confirmedLog, err := validateLogView(n.log)
-	if err != nil {
+	confirmedLog := pending.expectedLog
+	if err := n.verifyConfirmedLog(confirmedLog); err != nil {
 		return n.fail(fmt.Errorf(
 			"%w: persistence completion log: %w",
 			ErrInvariantViolation, err,
 		))
 	}
-	if confirmedLog != pending.expectedLog ||
-		confirmedLog.LastTerm > n.state.WorkingHardState.Term {
+	if confirmedLog.LastTerm > n.state.WorkingHardState.Term {
 		return n.fail(fmt.Errorf(
 			"%w: persistence completion log metadata mismatch",
 			ErrInvariantViolation,
@@ -556,6 +605,8 @@ func (n *Node) fail(cause error) ([]Effect, error) {
 	n.state.HeartbeatElapsedTicks = 0
 	n.state.ApplyingIndex = 0
 	n.pending = pendingElection{}
+	n.snapshotStage = nil
+	n.state.SnapshotPending = false
 	n.clearVotes()
 	return nil, cause
 }

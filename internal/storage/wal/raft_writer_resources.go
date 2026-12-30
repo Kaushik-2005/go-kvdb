@@ -34,6 +34,12 @@ type RaftWriterOptions struct {
 // Both slices remain caller-owned and must remain unchanged during Open.
 // A writer independently copies their contents rather than retaining them.
 type RaftWriterState struct {
+	// Generation zero preserves the original journal. Positive generations
+	// are anchored by an independently validated checkpoint.
+	Generation       uint64
+	BaseIndex        uint64
+	BaseTerm         uint64
+	FirstSequence    uint64
 	DatabaseID       [16]byte
 	NodeID           uint64
 	HardStateTerm    uint64

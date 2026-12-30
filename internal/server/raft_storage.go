@@ -50,12 +50,14 @@ type raftStorageAdapter struct {
 
 	confirmed raftstate.Record
 	metadata  raft.LogMetadata
+	boundary  raft.LogMetadata
 	failed    bool
 }
 
 var (
 	_ raftBatchStore          = (*raftStorageAdapter)(nil)
 	_ raft.ReplicationLogView = (*raftStorageAdapter)(nil)
+	_ raft.SnapshotLogView    = (*raftStorageAdapter)(nil)
 )
 
 func newRaftStorageAdapter(
@@ -78,7 +80,8 @@ func newRaftStorageAdapter(
 	if record.DatabaseID == ([16]byte{}) || record.NodeID == 0 ||
 		record.Generation == 0 ||
 		(record.Term == 0 && record.VotedFor != 0) ||
-		metadata.LastIndex != raft.LogIndex(log.count) ||
+		metadata.LastIndex < log.boundary.LastIndex ||
+		uint64(metadata.LastIndex-log.boundary.LastIndex) != uint64(log.count) ||
 		(metadata.LastIndex == 0) != (metadata.LastTerm == 0) ||
 		uint64(metadata.LastTerm) > record.Term {
 		return nil, errors.Join(errInvalidDriverOptions, errDriverInvariant)
@@ -89,6 +92,7 @@ func newRaftStorageAdapter(
 		log:       log,
 		confirmed: record,
 		metadata:  metadata,
+		boundary:  log.boundary,
 	}, nil
 }
 
@@ -100,7 +104,7 @@ func (a *raftStorageAdapter) checkReady() error {
 		return errRaftLogClosed
 	}
 	if a.log.count < 0 || a.log.count > len(a.log.slots) ||
-		a.log.Metadata() != a.metadata {
+		a.log.Metadata() != a.metadata || a.log.boundary != a.boundary {
 		return errDriverInvariant
 	}
 	if a.log.pending != nil {
@@ -296,4 +300,27 @@ func (a *raftStorageAdapter) EntryAt(index raft.LogIndex) (raft.Entry, bool) {
 		return raft.Entry{}, false
 	}
 	return a.log.EntryAt(index)
+}
+
+func (a *raftStorageAdapter) SnapshotBoundary() raft.LogMetadata {
+	if a == nil {
+		return raft.LogMetadata{}
+	}
+	return a.boundary
+}
+
+func (a *raftStorageAdapter) adoptSnapshotLog(expected, boundary raft.LogMetadata) error {
+	if a == nil || a.failed || a.log == nil || !a.log.live() || a.log.pending != nil || a.log.Metadata() != expected || a.log.boundary != boundary {
+		return errDriverInvariant
+	}
+	record, err := a.store.Current()
+	if err != nil {
+		return err
+	}
+	if record != a.confirmed {
+		return errDriverInvariant
+	}
+	a.metadata = expected
+	a.boundary = boundary
+	return nil
 }

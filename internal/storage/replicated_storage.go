@@ -2,6 +2,8 @@ package storage
 
 import (
 	"errors"
+	"go-kvdb/internal/storage/checkpoint"
+	"go-kvdb/internal/storage/snapshot"
 
 	"go-kvdb/internal/storage/filesystem"
 	"go-kvdb/internal/storage/raftstate"
@@ -23,6 +25,14 @@ type ReplicatedStorage struct {
 	failed   bool
 	closed   bool
 	closeErr error
+
+	options            ReplicatedOptions
+	checkpointRecord   *checkpoint.Record
+	checkpointSnapshot snapshot.FileInfo
+	snapshotReaders    uint64
+	incoming           *incomingSnapshot
+	// Narrow owner-only fault boundary; nil in production composition.
+	checkpointObserver func(string) error
 }
 
 func (s *ReplicatedStorage) checkReady() error {
@@ -127,6 +137,12 @@ func (s *ReplicatedStorage) Close() error {
 		return s.closeErr
 	}
 	s.failed = true
+	if s.incoming != nil && s.incoming.file != nil {
+		file := s.incoming.file
+		s.incoming.file = nil
+		s.closeErr = errors.Join(s.closeErr, file.Close())
+	}
+	s.incoming = nil
 
 	if s.journal != nil {
 		s.closeErr = errors.Join(s.closeErr, s.journal.Close())

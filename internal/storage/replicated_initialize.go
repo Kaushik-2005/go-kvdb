@@ -95,6 +95,7 @@ func initializeReplicatedWith(
 		access.publish == nil || access.openWriter == nil {
 		return nil, ErrInvalidOptions
 	}
+	opts = copyReplicatedOptions(opts)
 	if err := validateReplicatedOptions(opts); err != nil {
 		return nil, err
 	}
@@ -140,7 +141,9 @@ func initializeReplicatedWith(
 		return nil, err
 	}
 
-	destination := &ReplicatedStorage{}
+	destination := &ReplicatedStorage{
+		options: copyReplicatedOptions(opts),
+	}
 	segments := make([]wal.RaftSegmentInfo, 1)
 	expectedNamespace := &replicatedInventory{
 		hardStates: make([]artifactFile, 1),

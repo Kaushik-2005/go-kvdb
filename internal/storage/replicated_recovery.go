@@ -8,6 +8,7 @@ import (
 	"go-kvdb/internal/resource"
 	"go-kvdb/internal/storage/filesystem"
 	"go-kvdb/internal/storage/raftstate"
+	"go-kvdb/internal/storage/snapshot"
 	"go-kvdb/internal/storage/wal"
 )
 
@@ -21,24 +22,28 @@ const (
 	replicatedRecoveryTransferred
 	replicatedRecoveryFailed
 	replicatedRecoveryClosed
+	replicatedRecoveryRestoringSnapshot
 )
 
-// ReplicatedRecovery owns directory ownership, hard-state recovery, and a
-// separately reserved logical term table.
+// ReplicatedRecovery owns directory ownership, component recovery plans and
+// a separately reserved logical term table. Snapshot recovery is opt-in.
 //
 // It is single-owner, non-reentrant, and must not be copied. Its validated
 // state remains private: scanning neither established commitment nor permits
 // KV application or node activation.
 type ReplicatedRecovery struct {
-	noCopy storageNoCopy
+	checkpointRecovery *checkpointRecovery
+	noCopy             storageNoCopy
 
 	directory *filesystem.Directory
 	options   ReplicatedOptions
 	phase     replicatedRecoveryPhase
 
-	inventory    *replicatedInventory
-	hardRecovery *raftstate.Recovery
-	hardState    raftstate.Record
+	inventory        *replicatedInventory
+	hardRecovery     *raftstate.Recovery
+	hardState        raftstate.Record
+	snapshotRecovery *snapshot.Recovery
+	snapshotRead     bool
 
 	terms     []uint64
 	termLease *resource.Reservation
@@ -48,7 +53,7 @@ type ReplicatedRecovery struct {
 }
 
 // BeginReplicatedRecovery acquires exclusive directory ownership and validates
-// the namespace and hard-state history without repairing database artifacts.
+// the namespace, hard-state history and enabled snapshots without repairs.
 //
 // Directory acquisition may create LOCK. No database files are created,
 // removed, truncated, published or synchronized.
@@ -63,11 +68,19 @@ func BeginReplicatedRecovery(
 	if ctx == nil || path == "" {
 		return nil, ErrInvalidOptions
 	}
+	opts = copyReplicatedOptions(opts)
 	if err := validateReplicatedOptions(opts); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if opts.Snapshots != nil && opts.Snapshots.EnableCompaction {
+		child, err := beginCheckpointRecovery(ctx, path, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &ReplicatedRecovery{checkpointRecovery: child}, nil
 	}
 
 	dir, err := filesystem.AcquireDirectory(path)
@@ -87,7 +100,7 @@ func BeginReplicatedRecovery(
 		}
 	}()
 
-	r.inventory, err = inspectReplicatedNamespace(ctx, dir, opts.Writer)
+	r.inventory, err = inspectReplicatedNamespaceWithSnapshots(ctx, dir, opts.Writer, opts.Snapshots)
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +123,12 @@ func BeginReplicatedRecovery(
 	if err != nil {
 		return nil, err
 	}
+	if opts.Snapshots != nil {
+		r.snapshotRecovery, err = snapshot.BeginRecovery(ctx, dir, r.snapshotRecoveryOptions())
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := r.reinspectReplicated(ctx); err != nil {
 		return nil, err
 	}
@@ -121,6 +140,13 @@ func BeginReplicatedRecovery(
 // HardState returns the selected record by value before scanning or after
 // successful validation. It does not establish completed recovery.
 func (r *ReplicatedRecovery) HardState() (raftstate.Record, error) {
+	if r != nil && r.checkpointRecovery != nil {
+		c := r.checkpointRecovery
+		if c.phase != replicatedRecoveryReady && c.phase != replicatedRecoveryValidated {
+			return raftstate.Record{}, ErrInvalidRecoveryState
+		}
+		return c.hard, nil
+	}
 	if r == nil || r.hardRecovery == nil ||
 		(r.phase != replicatedRecoveryReady &&
 			r.phase != replicatedRecoveryValidated) {
@@ -130,7 +156,9 @@ func (r *ReplicatedRecovery) HardState() (raftstate.Record, error) {
 }
 
 // Scan validates all published journal history and classifies temporary
-// artifacts without performing repair or synchronization.
+// artifacts without repair or synchronization. Legacy snapshot boundaries
+// must match the complete recovered log. Checkpoint mode validates the selected
+// snapshot and reconstructs only its generation's retained suffix.
 //
 // visit receives borrowed command bytes valid only until it returns. It must
 // copy retained commands, must not mutate the directory, and must not reenter
@@ -143,6 +171,9 @@ func (r *ReplicatedRecovery) Scan(
 	ctx context.Context,
 	visit func(wal.RaftMutationView) error,
 ) (resultErr error) {
+	if r != nil && r.checkpointRecovery != nil {
+		return r.checkpointRecovery.scanLog(ctx, visit)
+	}
 	if r == nil || r.phase != replicatedRecoveryReady ||
 		r.directory == nil || r.inventory == nil ||
 		r.hardRecovery == nil {
@@ -227,6 +258,9 @@ func (r *ReplicatedRecovery) Scan(
 		scan.LastLogTerm() != lastTerm {
 		return wal.ErrInvalidJournalHistory
 	}
+	if err := r.validateSnapshotBoundaries(); err != nil {
+		return err
+	}
 
 	cleanup, err := classifyReplicatedJournalTemporary(
 		ctx, r.directory, r.inventory, scan,
@@ -247,15 +281,20 @@ func (r *ReplicatedRecovery) Scan(
 // Close releases component resources before directory ownership.
 //
 // It performs no repair, synchronization or artifact removal. Nil, zero-value
-// and repeated closure are harmless. Reentrant closure during Scan is rejected.
+// and repeated closure are harmless. Reentrant closure during scanning,
+// snapshot restoration or finishing is rejected.
 func (r *ReplicatedRecovery) Close() error {
+	if r != nil && r.checkpointRecovery != nil {
+		return r.checkpointRecovery.close()
+	}
 	if r == nil || r.phase == 0 ||
 		r.phase == replicatedRecoveryClosed ||
 		r.phase == replicatedRecoveryTransferred {
 		return nil
 	}
 	if r.phase == replicatedRecoveryScanning ||
-		r.phase == replicatedRecoveryFinishing {
+		r.phase == replicatedRecoveryFinishing ||
+		r.phase == replicatedRecoveryRestoringSnapshot {
 		return ErrInvalidRecoveryState
 	}
 
@@ -265,6 +304,11 @@ func (r *ReplicatedRecovery) Close() error {
 	r.releaseReplicatedTerms()
 
 	var resultErr error
+	if r.snapshotRecovery != nil {
+		r.snapshotRecovery.Close()
+		r.snapshotRecovery = nil
+	}
+	r.snapshotRead = false
 	if r.hardRecovery != nil {
 		resultErr = errors.Join(resultErr, r.hardRecovery.Close())
 		r.hardRecovery = nil
@@ -295,8 +339,8 @@ func (r *ReplicatedRecovery) releaseReplicatedTerms() {
 }
 
 func (r *ReplicatedRecovery) reinspectReplicated(ctx context.Context) error {
-	current, err := inspectReplicatedNamespace(
-		ctx, r.directory, r.options.Writer,
+	current, err := inspectReplicatedNamespaceWithSnapshots(
+		ctx, r.directory, r.options.Writer, r.options.Snapshots,
 	)
 	if err != nil {
 		return errors.Join(ErrRecoveryTargetChanged, err)
@@ -339,7 +383,9 @@ func compareReplicatedInventories(
 	}
 
 	if !sameGroup(expected.hardStates, current.hardStates) ||
-		!sameGroup(expected.hardTemps, current.hardTemps) {
+		!sameGroup(expected.hardTemps, current.hardTemps) ||
+		!sameGroup(expected.snapshots, current.snapshots) ||
+		!sameGroup(expected.snapshotTemps, current.snapshotTemps) {
 		return ErrRecoveryTargetChanged
 	}
 	for index, segment := range expected.segments {

@@ -5,14 +5,18 @@ import (
 	"errors"
 
 	"go-kvdb/internal/raft"
+	"go-kvdb/internal/storage/snapshot"
 )
 
 type raftDriverInput struct {
-	event         raft.Event
-	inbound       *raftDriverInbound
-	owned         *ownedRaftAppendEntries
-	proposalOwned *ownedRaftProposal
-	localAppend   raftLocalAppend
+	event           raft.Event
+	inbound         *raftDriverInbound
+	owned           *ownedRaftAppendEntries
+	proposalOwned   *ownedRaftProposal
+	localAppend     raftLocalAppend
+	captureSnapshot bool
+	snapshotData    *ownedSnapshotData
+	snapshotInfo    snapshot.FileInfo
 }
 
 // The owner retains this route through the complete effect chain.
@@ -28,6 +32,9 @@ type raftDriverReply struct {
 	heartbeat   raft.AppendEntriesResponse
 	localAppend raftLocalAppend
 	err         error
+
+	snapshot         snapshot.FileInfo
+	snapshotResponse raft.InstallSnapshotResponse
 }
 
 // HandleRequestVote admits one owned logical request and waits for its result.
@@ -145,7 +152,8 @@ func (d *raftDriver) admitRaftInboundWithResult(
 		d.snapshot.Lifecycle == raft.LifecycleFailed {
 		return raftDriverInput{}, errDriverUnavailable
 	}
-	if d.persistPending || len(d.inputs) == cap(d.inputs) {
+	if d.persistPending || d.capturePending ||
+		len(d.inputs) == cap(d.inputs) {
 		return raftDriverInput{}, errDriverBusy
 	}
 	if err := ctx.Err(); err != nil {
@@ -153,6 +161,13 @@ func (d *raftDriver) admitRaftInboundWithResult(
 	}
 	switch event.Kind {
 	case raft.EventRequestVote, raft.EventAppendEntries:
+	case raft.EventCompactLog:
+		if !d.options.EnableCompaction {
+			return raftDriverInput{}, errInvalidDriverOptions
+		}
+		if d.snapshot.LastApplied == 0 || d.snapshot.LastApplied <= d.snapshot.LogBoundary.LastIndex {
+			return raftDriverInput{}, errDriverBusy
+		}
 	case raft.EventProposeCommand:
 		if event.Proposal == nil || len(event.Proposal.Command) == 0 || len(event.Proposal.Command) > raft.MaxEntryCommandSize {
 			return raftDriverInput{}, raft.ErrInvalidEvent
@@ -307,6 +322,9 @@ func (d *raftDriver) rejectQueuedRaftInputsLocked(cause error) error {
 		select {
 		case input := <-d.inputs:
 			input.releaseOwnership()
+			if input.captureSnapshot {
+				d.capturePending = false
+			}
 			if input.inbound != nil {
 				result = errors.Join(result, completeRaftInbound(
 					input.inbound, raftDriverReply{err: cause},
@@ -319,13 +337,17 @@ func (d *raftDriver) rejectQueuedRaftInputsLocked(cause error) error {
 }
 
 func (d *raftDriver) processRaftInput(input raftDriverInput) error {
+	if input.captureSnapshot {
+		return d.processRaftSnapshotCapture(input)
+	}
+
 	// Includes the entire synchronous persistence and completion effect chain.
 	// Waiting callers must never release this ownership.
 	defer input.releaseOwnership()
 
 	if input.inbound == nil {
 		switch input.event.Kind {
-		case raft.EventRequestVoteResponse, raft.EventAppendEntriesResponse:
+		case raft.EventRequestVoteResponse, raft.EventAppendEntriesResponse, raft.EventInstallSnapshotResponse:
 		default:
 			return d.failRaftInput(input, errDriverInvariant)
 		}
@@ -353,7 +375,7 @@ func (d *raftDriver) processRaftInput(input raftDriverInput) error {
 // stepRaftInput is called only by the owner, including direct logical ticks.
 func (d *raftDriver) stepRaftInput(input raftDriverInput) error {
 	event := input.event
-	if event.Kind != raft.EventProposeCommand {
+	if event.Kind != raft.EventProposeCommand && event.Kind != raft.EventCompactLog {
 		timeout, err := selectRaftElectionTimeout(d.options)
 		if err != nil {
 			return d.failRaftInput(input, err)
@@ -412,6 +434,9 @@ func (d *raftDriver) executeRaftEffects(input raftDriverInput, effects []raft.Ef
 	if len(effects) > raft.MaxEffectsPerStep {
 		return d.failRaftInput(input, errDriverInvariant)
 	}
+	if len(effects) == 1 && effects[0].Kind == raft.EffectStageSnapshot {
+		return d.executeSnapshotStage(input, effects[0].SnapshotStage)
+	}
 	if len(effects) == 1 && effects[0].Kind == raft.EffectPersist {
 		if !allowPersistence {
 			return d.failRaftInput(input, errDriverInvariant)
@@ -424,16 +449,29 @@ func (d *raftDriver) executeRaftEffects(input raftDriverInput, effects []raft.Ef
 		}
 	}
 	if input.inbound != nil {
+		if input.event.Kind == raft.EventCompactLog && len(effects) == 0 {
+			d.mu.Lock()
+			running := d.phase == driverRunning && !d.stopClosed
+			d.mu.Unlock()
+			if !running {
+				return completeRaftInbound(input.inbound, raftDriverReply{err: errDriverUnavailable})
+			}
+			return completeRaftInbound(input.inbound, raftDriverReply{snapshot: input.snapshotInfo})
+		}
 		if input.event.Kind == raft.EventProposeCommand {
 			return d.deliverRaftLocalAppend(input, effects)
 		}
 		if len(effects) != 1 {
 			return d.failRaftInput(input, errDriverInvariant)
 		}
+		if input.event.Kind == raft.EventInstallSnapshot {
+			return d.deliverSnapshotReply(input, effects[0])
+		}
 		return d.deliverRaftReplyEffect(input, effects[0])
 	}
 	for _, effect := range effects {
-		if effect.Kind != raft.EffectSendRequestVote && effect.Kind != raft.EffectSendAppendEntries {
+		if effect.Kind != raft.EffectSendRequestVote && effect.Kind != raft.EffectSendAppendEntries &&
+			effect.Kind != raft.EffectSnapshotRequired {
 			return d.failRaftInput(input, errDriverInvariant)
 		}
 	}

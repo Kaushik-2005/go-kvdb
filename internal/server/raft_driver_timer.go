@@ -106,6 +106,14 @@ func (d *raftDriver) runOwnerWithTimer(timer raftDriverTimer) error {
 			d.resumeRaftTicks()
 		default:
 		}
+		select {
+		case result := <-d.snapshotReplies:
+			if err := d.processSnapshotChunkResult(result); err != nil {
+				return err
+			}
+			d.resumeRaftTicks()
+		default:
+		}
 
 		applied, err := d.applyOneRaftEntry()
 		if err != nil {
@@ -134,6 +142,11 @@ func (d *raftDriver) runOwnerWithTimer(timer raftDriverTimer) error {
 		select {
 		case <-d.stop:
 			return nil
+
+		case result := <-d.snapshotReplies:
+			if err := d.processSnapshotChunkResult(result); err != nil {
+				return err
+			}
 
 		case <-timer.C():
 			if err := d.processRaftTick(); err != nil {

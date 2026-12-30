@@ -26,6 +26,12 @@ type AppendEntriesHandler interface {
 	HandleAppendEntries(context.Context, protocol.Frame, []byte) (int, error)
 }
 
+// InstallSnapshotHandler explicitly enables bounded chunk transfer dispatch.
+type InstallSnapshotHandler interface {
+	RequestHandler
+	HandleInstallSnapshot(context.Context, protocol.Frame, []byte) (int, error)
+}
+
 // ListenRaft explicitly enables election request dispatch in addition to Echo.
 // Full AppendEntries dispatch requires the optional AppendEntriesHandler
 // capability. The endpoint borrows handler and never closes it.
@@ -62,11 +68,18 @@ func validateExchange(requestType, responseType protocol.MessageType, payload []
 		if responseType != protocol.MessageAppendEntriesResponse {
 			return 0, ErrUnexpectedMessage
 		}
+	case protocol.MessageInstallSnapshotRequest:
+		if responseType != protocol.MessageInstallSnapshotResponse {
+			return 0, ErrUnexpectedMessage
+		}
 	default:
 		return 0, ErrUnexpectedMessage
 	}
 	if err := validateRaftPayload(requestType, payload); err != nil {
 		return 0, err
+	}
+	if requestType == protocol.MessageInstallSnapshotRequest {
+		return protocol.InstallSnapshotResponsePayloadSize, nil
 	}
 	return protocol.RequestVoteResponsePayloadSize, nil
 }
@@ -91,6 +104,12 @@ func validateRaftPayload(kind protocol.MessageType, payload []byte) error {
 	case protocol.MessageAppendEntriesResponse:
 		_, err := protocol.DecodeAppendEntriesResponsePayload(payload)
 		return err
+	case protocol.MessageInstallSnapshotRequest:
+		_, err := protocol.DecodeInstallSnapshotRequestPayloadView(payload)
+		return err
+	case protocol.MessageInstallSnapshotResponse:
+		_, err := protocol.DecodeInstallSnapshotResponsePayload(payload)
+		return err
 	default:
 		return ErrUnexpectedMessage
 	}
@@ -110,6 +129,9 @@ func (e *Endpoint) acceptsRequest(kind protocol.MessageType) bool {
 	case protocol.MessageAppendEntriesRequest:
 		_, enabled := e.handler.(AppendEntriesHandler)
 		return enabled
+	case protocol.MessageInstallSnapshotRequest:
+		_, enabled := e.handler.(InstallSnapshotHandler)
+		return enabled
 	default:
 		return false
 	}
@@ -128,6 +150,7 @@ func (e *Endpoint) respondRequest(conn net.Conn, received *ReceivedFrame) error 
 	}
 	var responseType protocol.MessageType
 	var appendHandler AppendEntriesHandler
+	var installHandler InstallSnapshotHandler
 	switch request.Type {
 	case protocol.MessageRequestVote:
 		responseType = protocol.MessageRequestVoteResponse
@@ -140,23 +163,35 @@ func (e *Endpoint) respondRequest(conn net.Conn, received *ReceivedFrame) error 
 			return ErrUnexpectedMessage
 		}
 		responseType = protocol.MessageAppendEntriesResponse
+	case protocol.MessageInstallSnapshotRequest:
+		var enabled bool
+		installHandler, enabled = e.handler.(InstallSnapshotHandler)
+		if !enabled {
+			return ErrUnexpectedMessage
+		}
+		responseType = protocol.MessageInstallSnapshotResponse
 	default:
 		return ErrUnexpectedMessage
 	}
 	if err := validateRaftPayload(request.Type, request.Payload); err != nil {
 		return err
 	}
-	// All supported Raft responses have a fixed 16-byte payload.
-	reservation, err := e.opts.Budget.Acquire(protocol.RequestVoteResponsePayloadSize)
+	size := protocol.RequestVoteResponsePayloadSize
+	if installHandler != nil {
+		size = protocol.InstallSnapshotResponsePayloadSize
+	}
+	reservation, err := e.opts.Budget.Acquire(uint64(size))
 	if err != nil {
 		return err
 	}
 	defer reservation.Release()
-	var payload [protocol.RequestVoteResponsePayloadSize]byte
+	payload := make([]byte, size)
 	// Bound handler admission and waiting separately from header/payload I/O.
 	ctx, cancel := context.WithTimeout(e.shutdownCtx, e.opts.ExchangeTimeout)
 	var n int
-	if appendHandler != nil {
+	if installHandler != nil {
+		n, err = installHandler.HandleInstallSnapshot(ctx, request, payload)
+	} else if appendHandler != nil {
 		n, err = appendHandler.HandleAppendEntries(ctx, request, payload[:])
 	} else {
 		n, err = e.handler.HandleRequest(ctx, request, payload[:])

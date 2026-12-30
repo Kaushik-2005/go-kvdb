@@ -50,6 +50,7 @@ type State struct {
 	revision  uint64
 	usedBytes uint64
 	pending   *Prepared
+	snapshot  *Snapshot
 	closed    bool
 }
 
@@ -122,6 +123,9 @@ func (s *State) valid() bool {
 func (s *State) Evaluate(src []byte) (*Decision, error) {
 	if !s.valid() {
 		return nil, ErrInvalidState
+	}
+	if s.snapshot != nil {
+		return nil, ErrSnapshotBusy
 	}
 	if s.pending != nil {
 		return nil, ErrInvariantViolation
@@ -354,6 +358,9 @@ func (s *State) Apply(p *Prepared) error {
 	if !s.valid() {
 		return ErrInvalidState
 	}
+	if s.snapshot != nil {
+		return ErrSnapshotBusy
+	}
 	if p == nil || p.owner != s || !p.live() ||
 		s.revision == maxStateCounter {
 		return ErrInvariantViolation
@@ -417,13 +424,15 @@ func (s *State) Apply(p *Prepared) error {
 
 // Close discards pending work and releases state-owned allocations.
 //
-// It does not close the borrowed budget or independently owned ready decisions.
+// It first invalidates any export view. It does not close the borrowed budget
+// or independently owned ready decisions.
 func (s *State) Close() {
 	if s == nil || s.closed {
 		return
 	}
 	s.closed = true
 
+	s.snapshot.Close()
 	s.pending.Discard()
 
 	for key, entry := range s.entries {

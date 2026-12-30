@@ -15,6 +15,17 @@ import (
 	"go-kvdb/internal/transport"
 )
 
+// ReplicationSnapshotOptions enables snapshot recovery and explicit capture.
+// EnableCompaction additionally enables checkpoint recovery and installation.
+// Profile and membership expectations come from the KV implementation and
+// node configuration. Snapshots remain explicitly triggered by the caller.
+type ReplicationSnapshotOptions struct {
+	// EnableCompaction enables checkpoints, prefix collection and installation.
+	// All members must use this policy together.
+	EnableCompaction      bool
+	MaxPublishedSnapshots uint64
+}
+
 // ReplicationNodeOptions configures one member of a static three-node group.
 // Identities and membership must remain stable across restart; incarnation
 // must be fresh within the persistence-completion routing domain.
@@ -39,6 +50,10 @@ type ReplicationNodeOptions struct {
 	// callers must not mutate them concurrently with construction.
 	Client *transport.ClientServerOptions
 
+	// Snapshots nil preserves legacy startup. Recovery requires KV application.
+	// The configuration is copied; do not mutate it during construction.
+	Snapshots *ReplicationSnapshotOptions
+
 	TickInterval           time.Duration
 	RPCTimeout             time.Duration
 	ElectionMinTicks       uint64
@@ -51,7 +66,8 @@ type ReplicationNodeOptions struct {
 
 	// EnableKVApplication applies committed commands using the existing KV
 	// profile. False preserves replication-only operation. The profile is a
-	// trusted configuration/implementation contract, not a persisted selector.
+	// trusted configuration/implementation contract. Snapshot profile metadata
+	// must match that implementation.
 	// Execute requires this option. It submits canonical commands through
 	// Raft; it does not expose direct KV inspection. Client independently opts
 	// into network command execution.
@@ -91,6 +107,8 @@ func InitializeReplicationNode(ctx context.Context, path string, opts Replicatio
 // OpenReplicationNode validates and recovers a replicated journal, then
 // activates a follower. Journal recovery alone does not establish commitment
 // or apply commands. After activation, peer messages may confirm commitment.
+// Opt-in snapshots restore a validated applied prefix and its retained results;
+// journal entries above that prefix still require protocol commitment.
 // Standalone and election-only formats are not migrated.
 func OpenReplicationNode(ctx context.Context, path string, opts ReplicationNodeOptions) (*ReplicationNode, error) {
 	return openReplicationNode(ctx, path, opts, false)
@@ -102,6 +120,10 @@ func prepareReplicationNode(opts ReplicationNodeOptions) (raftDriverOptions, err
 	}
 	w := opts.Writer
 	maxInt := uint64(^uint(0) >> 1)
+	if opts.Snapshots != nil && (!opts.EnableKVApplication ||
+		opts.Snapshots.MaxPublishedSnapshots == 0 || opts.Snapshots.MaxPublishedSnapshots > maxInt) {
+		return raftDriverOptions{}, errInvalidDriverOptions
+	}
 	if w.Budget != nil || opts.MaxLogCommandBytes == 0 ||
 		w.SegmentTarget < wal.MinRaftSegmentTarget || w.SegmentTarget > uint64(1<<63-1) ||
 		w.MaxSegments == 0 || w.MaxSegments > maxInt ||
@@ -127,6 +149,10 @@ func prepareReplicationNode(opts ReplicationNodeOptions) (raftDriverOptions, err
 		return raftDriverOptions{}, err
 	}
 	prepared.Core.AppendNoopOnElection = true
+	prepared.EnableCompaction = opts.Snapshots != nil && opts.Snapshots.EnableCompaction
+	if prepared.EnableCompaction && (opts.Snapshots.MaxPublishedSnapshots < 2 || w.MaxTemporaryArtifacts < 2) {
+		return raftDriverOptions{}, errInvalidDriverOptions
+	}
 	return prepared, nil
 }
 
@@ -140,6 +166,10 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 	if opts.Client != nil {
 		copied := *opts.Client
 		opts.Client = &copied
+	}
+	if opts.Snapshots != nil {
+		copied := *opts.Snapshots
+		opts.Snapshots = &copied
 	}
 	driverOptions, err := prepareReplicationNode(opts)
 	if err != nil {
@@ -162,11 +192,6 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 		if err != nil {
 			return nil, err
 		}
-		applier, err := newRaftKVApplier(node.kvState)
-		if err != nil {
-			return nil, err
-		}
-		driverOptions.Applier = applier
 	}
 	node.log, err = newRaftLogBuffer(budget, opts.Writer.MaxLogicalEntries, opts.MaxLogCommandBytes)
 	if err != nil {
@@ -182,7 +207,11 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 	}
 	network := opts.Transport
 	network.LocalID, network.Budget = uint64(opts.LocalID), budget
-	node.endpoint, err = transport.ListenRaft(network, handler)
+	var peerHandler transport.RequestHandler = handler
+	if driverOptions.EnableCompaction {
+		peerHandler = &raftSnapshotProtocolHandler{raftReplicationProtocolHandler: handler, receiver: func() raftSnapshotReceiver { return installed.Load() }}
+	}
+	node.endpoint, err = transport.ListenRaft(network, peerHandler)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +232,15 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 		DatabaseID: opts.DatabaseID, NodeID: uint64(opts.LocalID), Writer: opts.Writer,
 	}
 	storageOptions.Writer.Budget = budget
+	if opts.Snapshots != nil {
+		members := driverOptions.Core.Members
+		storageOptions.Snapshots = &storage.ReplicatedSnapshotOptions{
+			EnableCompaction:      opts.Snapshots.EnableCompaction,
+			ProfileID:             1,
+			Members:               [3]uint64{uint64(members[0]), uint64(members[1]), uint64(members[2])},
+			MaxPublishedSnapshots: opts.Snapshots.MaxPublishedSnapshots,
+		}
+	}
 	if initialize {
 		// Validate the proposed empty follower before durable initialization.
 		if _, err := raft.NewNode(driverOptions.Core, raft.HardState{}, node.log); err != nil {
@@ -210,14 +248,37 @@ func openReplicationNode(ctx context.Context, path string, opts ReplicationNodeO
 		}
 		node.state, err = storage.InitializeReplicated(ctx, path, storageOptions)
 	} else {
-		err = node.recoverReplication(ctx, path, storageOptions, driverOptions)
+		driverOptions.RecoveredApplied, err = node.recoverReplication(ctx, path, storageOptions, driverOptions)
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Recovery may have replaced the private empty state. Bind the applier
+	// only now, before publishing a driver or opening client admission.
+	if opts.EnableKVApplication {
+		driverOptions.Applier, err = newRaftKVApplier(node.kvState)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if opts.Snapshots != nil {
+		driverOptions.Snapshotter = &raftNodeSnapshotCapturer{
+			state:             node.kvState,
+			store:             node.state,
+			log:               node.log,
+			lastPublished:     driverOptions.RecoveredApplied.LastIndex,
+			compactionEnabled: opts.Snapshots.EnableCompaction,
+		}
 	}
 	adapter, err := newRaftStorageAdapter(node.state, node.log)
 	if err != nil {
 		return nil, err
+	}
+	if opts.Snapshots != nil {
+		capturer := driverOptions.Snapshotter.(*raftNodeSnapshotCapturer)
+		capturer.adapter = adapter
+		applier := driverOptions.Applier.(*raftKVApplier)
+		capturer.onRestore = func(next *kv.State) { old := node.kvState; node.kvState = next; applier.state = next; old.Close() }
 	}
 	client, err := newRaftReplicationProtocolClient(opts.LocalID, node.endpoint, budget)
 	if err != nil {
@@ -246,16 +307,34 @@ func (n *ReplicationNode) recoverReplication(
 	path string,
 	opts storage.ReplicatedOptions,
 	driverOptions raftDriverOptions,
-) (resultErr error) {
+) (applied raft.LogMetadata, resultErr error) {
 	recovery, err := storage.BeginReplicatedRecovery(ctx, path, opts)
 	if err != nil {
-		return err
+		return raft.LogMetadata{}, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, recovery.Close()) }()
+	var restored *kv.State
+	var durable *storage.ReplicatedStorage
+	sink := raftSnapshotRestoreSink{budget: n.budget}
+	defer func() {
+		sink.Close()
+		if resultErr != nil {
+			restored.Close()
+			resultErr = errors.Join(resultErr, durable.Close())
+		}
+		resultErr = errors.Join(resultErr, recovery.Close())
+		if resultErr != nil {
+			applied = raft.LogMetadata{}
+		}
+	}()
 	hard, err := recovery.HardState()
 	if err != nil {
-		return err
+		return raft.LogMetadata{}, err
 	}
+	baseIndex, baseTerm, err := recovery.RecoveredLogBoundary()
+	if err != nil {
+		return raft.LogMetadata{}, err
+	}
+	n.log.boundary = raft.LogMetadata{LastIndex: raft.LogIndex(baseIndex), LastTerm: raft.Term(baseTerm)}
 	if err := recovery.Scan(ctx, func(view wal.RaftMutationView) error {
 		mutation := view.Mutation
 		entry := raft.Entry{
@@ -270,7 +349,7 @@ func (n *ReplicationNode) recoverReplication(
 		default:
 			return errDriverInvariant
 		}
-		prepared, err := n.log.prepare(raft.Term(hard.Term), 0, raft.LogMutation{
+		prepared, err := n.log.prepare(raft.Term(hard.Term), raft.LogIndex(baseIndex), raft.LogMutation{
 			From: entry.Index, Entries: []raft.Entry{entry},
 		})
 		if err != nil {
@@ -279,17 +358,62 @@ func (n *ReplicationNode) recoverReplication(
 		defer prepared.abort()
 		return n.log.install(prepared)
 	}); err != nil {
-		return err
+		return raft.LogMetadata{}, err
+	}
+	selected, found, err := recovery.RecoveredSnapshot()
+	if err != nil {
+		return raft.LogMetadata{}, err
+	}
+	if found {
+		if n.kvState == nil {
+			return raft.LogMetadata{}, errInvalidDriverOptions
+		}
+		info, err := recovery.ReadSnapshot(ctx, &sink)
+		if err != nil {
+			return raft.LogMetadata{}, err
+		}
+		if info != selected {
+			return raft.LogMetadata{}, errDriverInvariant
+		}
+		applied = raft.LogMetadata{
+			LastIndex: raft.LogIndex(selected.Header.LastIncludedIndex),
+			LastTerm:  raft.Term(selected.Header.LastIncludedTerm),
+		}
 	}
 	// Validate membership eligibility, hard state and private log before any
 	// recovery repair. The temporary core emits no events or external effects.
-	if _, err := raft.NewNode(driverOptions.Core, raft.HardState{
-		Term: raft.Term(hard.Term), VotedFor: raft.NodeID(hard.VotedFor),
-	}, n.log); err != nil {
-		return errors.Join(errInvalidDriverOptions, err)
+	construct := raft.NewNodeWithSnapshot
+	if driverOptions.EnableCompaction {
+		construct = raft.NewNodeWithCheckpoint
 	}
-	n.state, err = recovery.Finish(ctx)
-	return err
+	if _, err := construct(driverOptions.Core, raft.HardState{
+		Term: raft.Term(hard.Term), VotedFor: raft.NodeID(hard.VotedFor),
+	}, n.log, applied); err != nil {
+		return raft.LogMetadata{}, errors.Join(errInvalidDriverOptions, err)
+	}
+	durable, err = recovery.Finish(ctx)
+	if err != nil {
+		return raft.LogMetadata{}, err
+	}
+	if found {
+		restored, err = sink.restore.Finish()
+		if err != nil {
+			return raft.LogMetadata{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return raft.LogMetadata{}, err
+	}
+	// All remaining work is ownership transfer. No driver can access either
+	// state before its later construction and admission gates.
+	if restored != nil {
+		n.kvState.Close()
+		n.kvState = restored
+		restored = nil
+	}
+	n.state = durable
+	durable = nil
+	return applied, nil
 }
 
 // Addr returns the peer listener address, not a client database address.
@@ -301,8 +425,8 @@ func (n *ReplicationNode) Addr() (string, error) {
 }
 
 // Inspect returns the last published consensus snapshot. Recovery restores
-// zero commit/applied indexes; later protocol processing may advance commit
-// and, when explicitly enabled, application progress.
+// zero commit/applied indexes, or a validated/restored snapshot boundary;
+// subsequent protocol processing may advance commitment and application.
 func (n *ReplicationNode) Inspect() (raft.Snapshot, error) {
 	if n == nil {
 		return raft.Snapshot{}, errDriverUnavailable

@@ -12,8 +12,9 @@ import (
 // A successful unbuffered handoff transfers owned to exactly one worker.
 // Rejected handoffs remain the dispatcher's cleanup responsibility.
 type raftDriverPeerJob struct {
-	effect raft.Effect
-	owned  *ownedRaftAppendEntries
+	snapshot *snapshotChunkJob
+	effect   raft.Effect
+	owned    *ownedRaftAppendEntries
 }
 
 // Workers borrow their dependencies and never access the core.
@@ -38,6 +39,10 @@ func (d *raftDriver) runRaftPeerWorker(index int) {
 		case <-d.shutdownCtx.Done():
 			return
 		case job := <-d.peerJobs[index]:
+			if job.snapshot != nil {
+				d.executeSnapshotChunkJob(index, job.snapshot)
+				continue
+			}
 			event, err := d.executeRaftPeerJob(index, job)
 			if err != nil {
 				if errors.Is(err, errDriverInvariant) {
@@ -58,9 +63,19 @@ func (d *raftDriver) executeRaftPeerJob(index int, job raftDriverPeerJob) (raft.
 
 // The unbuffered handoff never waits or retains an outbound backlog.
 func (d *raftDriver) tryDispatchRaftRequest(effect raft.Effect) (bool, error) {
+	if effect.Kind == raft.EffectSnapshotRequired {
+		remaining := effect
+		remaining.Kind = 0
+		remaining.SnapshotRequired = raft.SnapshotRequirement{}
+		if remaining != (raft.Effect{}) {
+			return false, errDriverInvariant
+		}
+		return d.tryDispatchSnapshot(effect.SnapshotRequired)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.phase != driverRunning || d.stopClosed || d.persistPending {
+	if d.phase != driverRunning || d.stopClosed ||
+		d.persistPending || d.capturePending {
 		return false, nil
 	}
 	if d.snapshot.Lifecycle != raft.LifecycleReady ||
@@ -133,9 +148,13 @@ func (d *raftDriver) tryDispatchRaftRequest(effect raft.Effect) (bool, error) {
 func validateRaftReplicationEffect(request raft.AppendEntries, snapshot raft.Snapshot) error {
 	previous := request.PrevLog
 	if snapshot.Role != raft.RoleLeader || request.LeaderCommit != snapshot.CommitIndex ||
+		previous.LastIndex < snapshot.LogBoundary.LastIndex ||
 		(previous.LastIndex == 0) != (previous.LastTerm == 0) ||
 		previous.LastIndex > snapshot.Log.LastIndex || previous.LastTerm > snapshot.Log.LastTerm ||
 		previous.LastTerm > request.Term {
+		return errDriverInvariant
+	}
+	if previous.LastIndex == snapshot.LogBoundary.LastIndex && previous.LastTerm != snapshot.LogBoundary.LastTerm {
 		return errDriverInvariant
 	}
 	if previous.LastIndex == snapshot.Log.LastIndex && previous.LastTerm != snapshot.Log.LastTerm {
@@ -214,7 +233,8 @@ func (d *raftDriver) offerRaftResponse(event raft.Event) bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.phase != driverRunning || d.stopClosed || d.persistPending ||
+	if d.phase != driverRunning || d.stopClosed ||
+		d.persistPending || d.capturePending ||
 		d.snapshot.Lifecycle != raft.LifecycleReady {
 		return false
 	}

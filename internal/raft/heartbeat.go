@@ -31,13 +31,14 @@ func (n *Node) receiveAppendEntries(
 		return n.fail(ErrInvariantViolation)
 	}
 
-	term, found, err := lookupLogTerm(
-		n.log, n.state.Log, request.PrevLog.LastIndex,
-	)
+	term, found, err := n.lookupTerm(request.PrevLog.LastIndex)
 	if err != nil {
 		return n.fail(err)
 	}
-	matches := found && term == request.PrevLog.LastTerm
+	// The virtual zero sentinel does not establish consistency with a
+	// follower whose committed prefix has already been compacted.
+	matches := request.PrevLog.LastIndex >= n.boundary.LastIndex &&
+		found && term == request.PrevLog.LastTerm
 
 	var mutation *LogMutation
 	commitAfter := n.state.CommitIndex
@@ -105,9 +106,7 @@ func (n *Node) followerLogMutation(
 	}
 
 	incoming := *request.Entry
-	localTerm, found, err := lookupLogTerm(
-		n.log, n.state.Log, incoming.Index,
-	)
+	localTerm, found, err := n.lookupTerm(incoming.Index)
 	if err != nil {
 		return nil, err
 	}
@@ -236,9 +235,7 @@ func (n *Node) heartbeatEffects() ([]Effect, error) {
 		return n.fail(ErrInvariantViolation)
 	}
 
-	term, found, err := lookupLogTerm(
-		n.log, n.state.Log, n.state.Log.LastIndex,
-	)
+	term, found, err := n.lookupTerm(n.state.Log.LastIndex)
 	if err != nil {
 		return n.fail(err)
 	}
@@ -258,6 +255,16 @@ func (n *Node) heartbeatEffects() ([]Effect, error) {
 		}
 
 		request, err := n.replicationRequest(progress)
+		if err == errSnapshotRequired {
+			effects = append(effects, Effect{
+				Kind: EffectSnapshotRequired,
+				SnapshotRequired: SnapshotRequirement{
+					From: n.config.LocalID, To: peer,
+					Term: n.state.DurableHardState.Term, Boundary: n.boundary,
+				},
+			})
+			continue
+		}
 		if err != nil {
 			return n.fail(err)
 		}

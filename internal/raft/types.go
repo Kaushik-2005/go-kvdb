@@ -122,9 +122,15 @@ type Snapshot struct {
 	WorkingHardState HardState
 	DurableHardState HardState
 	Log              LogMetadata
+	// LogBoundary is the accepted snapshot boundary, independent of the last
+	// retained entry. Zero preserves complete-log operation.
+	LogBoundary LogMetadata
+	// SnapshotPending pauses ordinary core events during owner-side file/state work.
+	SnapshotPending bool
 
 	// CommitIndex is the highest entry known committed.
-	// It starts at zero and is distinct from state-machine application.
+	// It starts at zero, or at an independently validated snapshot boundary,
+	// and is distinct from state-machine application.
 	CommitIndex LogIndex
 
 	// Progress follows Members order and is populated only while leader.
@@ -132,7 +138,8 @@ type Snapshot struct {
 	Progress [3]ReplicationProgress
 
 	// LastApplied is the highest successfully applied index.
-	// It is volatile application progress, not a durable checkpoint.
+	// It is volatile progress initialized from zero or from an independently
+	// validated, restored snapshot boundary. The field itself is not durable.
 	LastApplied LogIndex
 
 	// ApplyingIndex identifies the outstanding application, or zero.

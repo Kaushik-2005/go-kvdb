@@ -1,5 +1,9 @@
 package raft
 
+import "errors"
+
+var errSnapshotRequired = errors.New("raft: peer requires snapshot")
+
 // persistLeaderNoop starts one current-term append after election.
 // Replication requests are constructed only after persistence succeeds.
 func (n *Node) persistLeaderNoop() ([]Effect, error) {
@@ -92,9 +96,13 @@ func (n *Node) updateReplicationProgress(
 	if response.RequestLastIndex > n.state.Log.LastIndex {
 		return ErrInvariantViolation
 	}
-	term, found, err := lookupLogTerm(
-		n.log, n.state.Log, response.RequestPrevLog.LastIndex,
-	)
+	// Higher terms were handled by receiveAppendEntriesResponse before this
+	// point. An old request can no longer establish progress using a prefix
+	// that this leader has compacted away.
+	if response.RequestPrevLog.LastIndex < n.boundary.LastIndex {
+		return nil
+	}
+	term, found, err := n.lookupTerm(response.RequestPrevLog.LastIndex)
 	if err != nil {
 		return err
 	}
@@ -176,9 +184,10 @@ func (n *Node) replicationRequest(
 		}
 	}
 
-	previousTerm, found, err := lookupLogTerm(
-		n.log, n.state.Log, previous,
-	)
+	if previous < n.boundary.LastIndex {
+		return AppendEntries{}, errSnapshotRequired
+	}
+	previousTerm, found, err := n.lookupTerm(previous)
 	if err != nil {
 		return AppendEntries{}, err
 	}
@@ -211,9 +220,7 @@ func (n *Node) replicationRequest(
 			return AppendEntries{}, ErrInvariantViolation
 		}
 
-		entryTerm, found, err := lookupLogTerm(
-			n.log, n.state.Log, entry.Index,
-		)
+		entryTerm, found, err := n.lookupTerm(entry.Index)
 		if err != nil {
 			return AppendEntries{}, err
 		}
@@ -248,7 +255,7 @@ func (n *Node) advanceLeaderCommit() error {
 	}
 
 	last := n.state.Log.LastIndex
-	lastTerm, found, err := lookupLogTerm(n.log, n.state.Log, last)
+	lastTerm, found, err := n.lookupTerm(last)
 	if err != nil {
 		return err
 	}
@@ -292,7 +299,7 @@ func (n *Node) advanceLeaderCommit() error {
 
 	candidate := matches[1]
 	if candidate > n.state.CommitIndex {
-		term, found, err := lookupLogTerm(n.log, n.state.Log, candidate)
+		term, found, err := n.lookupTerm(candidate)
 		if err != nil {
 			return err
 		}

@@ -60,6 +60,17 @@ func validateLogView(view LogView) (LogMetadata, error) {
 		)
 	}
 
+	boundary, err := inspectLogBoundary(view, metadata)
+	if err != nil {
+		return LogMetadata{}, err
+	}
+	if boundary.LastIndex != 0 {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: compacted log activation is not supported yet",
+			ErrInvalidLog,
+		)
+	}
+
 	if _, found, err := lookupLogTerm(view, metadata, 0); err != nil || !found {
 		return LogMetadata{}, fmt.Errorf(
 			"%w: invalid zero boundary", ErrInvalidLog,
@@ -243,6 +254,15 @@ func ValidateLogMutation(
 	currentTerm Term,
 	mutation LogMutation,
 ) (LogMetadata, error) {
+	boundary, boundaryErr := inspectLogBoundary(view, expected)
+	if boundaryErr != nil {
+		return LogMetadata{}, fmt.Errorf(
+			"%w: invalid mutation boundary: %w", ErrInvariantViolation, boundaryErr,
+		)
+	}
+	if committed < boundary.LastIndex {
+		return LogMetadata{}, fmt.Errorf("%w: commitment below snapshot boundary", ErrInvariantViolation)
+	}
 	if !validLogMetadata(expected) ||
 		expected.LastTerm > currentTerm ||
 		committed > expected.LastIndex {

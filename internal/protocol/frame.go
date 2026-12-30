@@ -64,6 +64,10 @@ const (
 
 	// MessageAppendEntriesResponse carries the full AppendEntries result.
 	MessageAppendEntriesResponse MessageType = 0x0106
+	// MessageInstallSnapshotRequest carries one bounded snapshot chunk.
+	MessageInstallSnapshotRequest MessageType = 0x0107
+	// MessageInstallSnapshotResponse distinguishes acceptance and installation.
+	MessageInstallSnapshotResponse MessageType = 0x0108
 )
 
 // Header contains decoded V1 header fields.
@@ -243,6 +247,9 @@ func validateMessageLength(kind MessageType, total uint32) error {
 		// Check the message-specific range after the common frame limits.
 	case MessageAppendEntriesResponse:
 		exact = FrameHeaderSize + AppendEntriesResponsePayloadSize
+	case MessageInstallSnapshotRequest:
+	case MessageInstallSnapshotResponse:
+		exact = FrameHeaderSize + InstallSnapshotResponsePayloadSize
 	default:
 		return ErrUnsupportedType
 	}
@@ -256,6 +263,11 @@ func validateMessageLength(kind MessageType, total uint32) error {
 	if kind == MessageAppendEntriesRequest &&
 		(total < FrameHeaderSize+AppendEntriesRequestPrefixSize ||
 			total > FrameHeaderSize+MaxAppendEntriesRequestPayloadSize) {
+		return ErrInvalidEncoding
+	}
+	if kind == MessageInstallSnapshotRequest &&
+		(total < FrameHeaderSize+InstallSnapshotRequestPrefixSize+1 ||
+			total > FrameHeaderSize+MaxInstallSnapshotPayloadSize) {
 		return ErrInvalidEncoding
 	}
 	return nil
